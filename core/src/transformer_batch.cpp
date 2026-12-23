@@ -19,13 +19,16 @@ inline int32_t clamp_i32(int64_t v) noexcept {
 
 }  // namespace
 
-StatusCode TernaryTransformer::forward_batch(
-    const uint32_t* tokens, std::size_t batch, uint32_t start_pos,
-    uint64_t seq_id, PagedKvCache& kv, BackendKind backend,
+StatusCode TernaryTransformer::forward_batch_slots(
+    const uint32_t* tokens, const uint32_t* positions, const uint64_t* seq_ids,
+    std::size_t batch, PagedKvCache& kv, BackendKind backend,
     std::size_t active_layers, std::vector<int32_t>& out_logits_batch) const {
   if (batch == 0) return StatusCode::kOk;
-  if (!tokens) return StatusCode::kInvalidArg;
-  if (start_pos + batch > cfg_.max_seq_len) return StatusCode::kOutOfRange;
+  if (!tokens || !positions || !seq_ids) return StatusCode::kInvalidArg;
+  for (std::size_t b = 0; b < batch; ++b) {
+    if (positions[b] >= cfg_.max_seq_len) return StatusCode::kOutOfRange;
+    if (tokens[b] >= cfg_.vocab_size) return StatusCode::kOutOfRange;
+  }
 
   const std::size_t dim = cfg_.dim;
   const std::size_t hidden = cfg_.hidden_dim;
@@ -37,7 +40,6 @@ StatusCode TernaryTransformer::forward_batch(
   scratch_.ensure(dim, hidden, kv_dim, head_dim, cfg_.vocab_size);
   std::vector<int32_t> x_batch(batch * dim, 0);
   for (std::size_t b = 0; b < batch; ++b) {
-    if (tokens[b] >= cfg_.vocab_size) return StatusCode::kOutOfRange;
     const std::size_t off = static_cast<std::size_t>(tokens[b]) * dim;
     for (std::size_t i = 0; i < dim; ++i) x_batch[b * dim + i] = token_emb_[off + i];
   }
@@ -86,19 +88,22 @@ StatusCode TernaryTransformer::forward_batch(
     }
 
     for (std::size_t b = 0; b < batch; ++b) {
-      const uint32_t pos = start_pos + static_cast<uint32_t>(b);
+      const uint32_t pos = positions[b];
       int32_t* q = q_b.data() + b * dim;
       int32_t* k = k_b.data() + b * kv_dim;
       int32_t* v = v_b.data() + b * kv_dim;
       for (std::size_t h = 0; h < cfg_.n_heads; ++h) apply_rope_q16(q + h * head_dim, head_dim, pos);
       for (std::size_t h = 0; h < cfg_.n_kv_heads; ++h) apply_rope_q16(k + h * head_dim, head_dim, pos);
-      if ((st = kv.append_kv_at(seq_id, l, pos, k, v)) != StatusCode::kOk) return st;
+      if ((st = kv.append_kv_at(seq_ids[b], l, pos, k, v)) != StatusCode::kOk) return st;
     }
-    if ((st = flash_attention_gqa_batch_q16(
-             q_b.data(), batch, seq_id, l, start_pos, cfg_.n_heads,
-             cfg_.n_kv_heads, head_dim, kv, attn_b.data(), scratch_.pk.data(),
-             scratch_.pv.data(), scratch_.acc_attn.data())) != StatusCode::kOk) {
-      return st;
+    for (std::size_t b = 0; b < batch; ++b) {
+      if ((st = flash_attention_gqa_q16(
+               q_b.data() + b * dim, seq_ids[b], l, positions[b], cfg_.n_heads,
+               cfg_.n_kv_heads, head_dim, kv, attn_b.data() + b * dim,
+               scratch_.pk.data(), scratch_.pv.data(),
+               scratch_.acc_attn.data())) != StatusCode::kOk) {
+        return st;
+      }
     }
 
     if ((st = proj_batch(lw.wo_t16, dim, dim, attn_b, o_b)) != StatusCode::kOk) return st;
@@ -128,6 +133,21 @@ StatusCode TernaryTransformer::forward_batch(
                 norm_x.data() + b * dim);
   }
   return proj_batch(lm_head_t16_, cfg_.vocab_size, dim, norm_x, out_logits_batch);
+}
+
+StatusCode TernaryTransformer::forward_batch(
+    const uint32_t* tokens, std::size_t batch, uint32_t start_pos,
+    uint64_t seq_id, PagedKvCache& kv, BackendKind backend,
+    std::size_t active_layers, std::vector<int32_t>& out_logits_batch) const {
+  if (batch == 0) return StatusCode::kOk;
+  if (start_pos + batch > cfg_.max_seq_len) return StatusCode::kOutOfRange;
+  std::vector<uint32_t> positions(batch);
+  std::vector<uint64_t> seq_ids(batch, seq_id);
+  for (std::size_t b = 0; b < batch; ++b) {
+    positions[b] = start_pos + static_cast<uint32_t>(b);
+  }
+  return forward_batch_slots(tokens, positions.data(), seq_ids.data(), batch,
+                             kv, backend, active_layers, out_logits_batch);
 }
 
 }  // namespace bitflow

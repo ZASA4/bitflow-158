@@ -122,6 +122,15 @@ class TernaryTransformer {
                            std::size_t active_layers,
                            std::vector<int32_t>& out_logits_batch) const;
 
+  // Packs B tokens from independent (seq_id, pos) slots into a single
+  // Batched GEMM pass (used by ContinuousBatchScheduler).
+  StatusCode forward_batch_slots(const uint32_t* tokens,
+                                 const uint32_t* positions,
+                                 const uint64_t* seq_ids, std::size_t batch,
+                                 PagedKvCache& kv, BackendKind backend,
+                                 std::size_t active_layers,
+                                 std::vector<int32_t>& out_logits_batch) const;
+
   StatusCode generate(const std::vector<uint32_t>& prompt,
                       std::size_t max_new_tokens, BackendKind backend,
                       uint64_t seed, bool greedy,
