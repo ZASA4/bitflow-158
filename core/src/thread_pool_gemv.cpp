@@ -173,7 +173,8 @@ StatusCode ThreadPool::gemv_tile16_parallel(const uint8_t* tile16,
   if (tile_len < need || y_len < rows) return StatusCode::kOutOfRange;
   // Claim 4-tile (64-row) quad-tile macro-blocks on large matrices to keep
   // M3 Pro P-cores saturated while eliminating E-core tail stragglers.
-  const std::size_t chunk_tiles = (n_tiles >= worker_count_ * 8u) ? 4u : 2u;
+  const std::size_t chunk_tiles =
+      std::max<std::size_t>(1u, std::min<std::size_t>(4u, n_tiles / (worker_count_ * 4u)));
   Tile16Ctx ctx{tile16, kg, rows, n_tiles, chunk_tiles, &arena, y};
   run_barrier(&exec_tile16_gemv, &ctx);
   return static_cast<StatusCode>(ctx.first_err.load(std::memory_order_acquire));

@@ -1,12 +1,15 @@
 #include "bitflow/thread_pool.hpp"
 
 #include <algorithm>
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#endif
 
 namespace bitflow {
 
 namespace {
 
-constexpr int kSpinIters = 128;
+constexpr int kSpinIters = 512;
 
 inline void spin_pause() noexcept {
 #if defined(__aarch64__) || defined(__arm64__)
@@ -90,6 +93,9 @@ ThreadPool::~ThreadPool() {
 }
 
 void ThreadPool::worker_loop(std::size_t tid) {
+#if defined(__APPLE__)
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
   uint64_t seen = 0;
   while (true) {
     uint64_t cur = work_epoch_.load(std::memory_order_acquire);
