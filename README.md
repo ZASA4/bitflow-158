@@ -5,56 +5,51 @@
 
 Zero-dependency, mathematically closed, multiplier-free 1.58-bit ternary (`{-1, 0, +1}`) neural inference, bounded-drift Test-Time Training (TTT), and cryptographically verifiable execution engine in C++20, ARM64 NEON, Apple Metal, and Python 3.12+ standard library.
 
-## Architecture
+## Architecture (v1.0.0)
 
-- **Shannon-optimal `trit5` codec**: Packs 5 trits into 1 byte (`3^5 = 243 <= 256`, `1.60` bits/weight = `99.06%` of $\log_2 3$) with exhaustive bijectivity and strict rejection of illegal states `243..255`.
-- **0-bit cross-backend determinism**: Exact `int64_t` superaccumulation guarantees `memcmp == 0` across Scalar, Multi-Thread work-stealing pool (`1/2/4/8+` threads), ARM64 NEON (`vqtbl1q_s8` LUT), and Apple Metal (`MSL` unified-memory compute shaders), with zero floating-point multiplications in ternary GEMV/GEMM hot loops.
-- **Deterministic fixed-point operators**: Pure-integer Q16.16 RMSNorm (`isqrt64`), Bhaskara RoPE tables, and piecewise-linear SiLU/SwiGLU eliminating cross-OS `libm` drift.
-- **Zero-copy `.bf158` format & paged KV-cache**: 64-byte aligned `mmap` binary format protected by Castagnoli CRC32C (header, descriptor table, and payload) plus refcounted GQA KV pages with `O(1)` copy-on-write prefix forking.
-- **Bounded-drift TTT-Ternary**: Online multiplier-free adaptation using `int16_t` latent shadow accumulators, hysteresis deadzone, L-infinity Lyapunov drift clamping, and exact `O(1)` rollback.
-- **Cryptographic inference receipts**: Zero-dependency FIPS 180-4 SHA-256 Merkle commitments over `(model_hash, input_tokens_hash, per_layer_hashes, output_logits_hash)` with `100%` single-bit tamper detection.
-- **Lossless speculative self-verification**: Early-exit ternary draft verified against full target logits with paged KV rollback, preserving exact token-for-token greedy parity.
+- **Shannon-optimal `trit5` + `TILE16` Layout**: Packs 5 trits into 1 byte (`3^5 = 243 <= 256`, `1.60` bpw = `99.06%` of $\log_2 3$) interleaved across 16-row `TILE16` slices with strict rejection of illegal states `243..255`.
+- **Division-free Base-3 Hardware Register LUTs**: Exact identity `q = (b * 57) >> 9` (`q == b / 9` for all `b in [0, 242]`) and `r = b - 9 * q` drives ARM64 NEON `vqtbl2q_u8`/`vqtbl1q_u8` lookups over split `27+9` activation LUTs with zero floating-point ops and zero division instructions.
+- **Persistent Atomic-Barrier Thread Pool**: Cache-line padded (`alignas(64)`) C++20 atomic epoch barriers with spin-before-wait dispatch `TILE16` NEON kernels across all CPU cores with zero heap allocation per call.
+- **Apple Metal Unified-Memory Compute**: Persistent `MTLResourceStorageModeShared` buffer registration, single-command-buffer batching, SRAM-cached Base-3 `char4` unpack tables + chunked activations, and exact `int64_t` accumulation.
+- **Single-Pass Batched GEMM & Speculative Self-Verification**: Reads each `TILE16` weight byte once across `gamma + 1` tokens in `forward_batch`, paired with an early-exit layer-0 draft head for lossless exact-match speculative decoding.
+- **Fused QKV & SwiGLU + Deterministic Fixed-Point Ops**: Shares one activation LUT across QKV and gate/up projections; pure-integer Q16.16 RMSNorm (`isqrt64`) and Bhaskara RoPE eliminate cross-OS `libm` drift.
+- **`.bf158` Zero-Copy `mmap` & Paged KV-Cache**: Native `TILE16` tensor layout with eager or lazy-verified Castagnoli CRC32C streaming plus refcounted copy-on-write GQA KV prefix forking.
+- **Sparse Undo-Log TTT-Ternary**: Multiplier-free online adaptation with `int16_t` latent shadow accumulators, Lyapunov L-infinity drift clamping, and sparse byte-level undo rollback (`memcmp == 0`).
+- **Cryptographic Merkle Receipts & Zero-Dep UTF-8 BPE**: FIPS 180-4 SHA-256 Merkle commitments over `(model_hash, input_tokens_hash, per_layer_hashes, output_logits_hash)` and a bijective byte-level BPE tokenizer supporting ASCII, Arabic, code, JSON, and raw binary.
 
 ## Measured Hardware Benchmarks (`benchmarks/latest.json`)
 
-Measured on `Apple M3 Pro` (`arm64`, 12 CPU threads, Release `-O3`):
+Measured on `Apple M3 Pro` (`arm64`, 12 CPU threads, Release `-O3`, LLM-scale `4096 x 11008` matrix, 12-layer `dim=512, hidden=1024` transformer):
 
-| Metric | Value |
-| --- | --- |
-| Encoding Density / Shannon Efficiency | `1.6000` bpw / `99.0600%` |
-| Scalar GEMV Throughput | `0.8354` GB/s |
-| ARM64 NEON LUT GEMV Throughput | `0.9900` GB/s |
-| Multi-Thread GEMV Throughput (12 threads) | `2.4486` GB/s |
-| Apple Metal GEMV Throughput (`Apple M3 Pro`) | `0.5762` GB/s |
-| Cross-Backend Hamming Distance | `0` (`bit_exact_verified: true`) |
-| `.bf158` Cold `mmap` Load Latency | `306.2920` us |
-| KV-Cache Prefix Fork Bytes Copied | `0` bytes |
-| TTT Adaptation Step Latency (1,000 steps bounded) | `0.6311` us (`rollback_exact: true`) |
-| Merkle Receipt Verify Latency | `2.3698` us |
-| Single-Bit Tamper Detection Rate | `1.0000` (`100%`) |
-| Speculative Decode Exact Match / Speedup | `true` / `0.5753x` (tiny synthetic model) |
+| Metric | Value | Speedup vs Scalar |
+| --- | --- | --- |
+| Encoding Density / Shannon Efficiency | `1.6000` bpw / `99.0600%` | — |
+| Scalar GEMV Oracle | `0.8898` GB/s | `1.00x` |
+| ARM64 NEON `vqtbl2q`/`vqtbl1q` TILE16 (1T) | `10.9584` GB/s | **`12.32x`** |
+| Apple Metal Unified-Memory TILE16 | `25.2393` GB/s | **`28.36x`** |
+| Multi-Thread Atomic-Barrier TILE16 (12T) | `46.8736` GB/s | **`52.68x`** |
+| Batched Ternary GEMM (`B = 8` effective) | `38.9285` GB/s | — |
+| Cross-Backend Hamming Distance | `0` (`bit_exact_verified: true`) | — |
+| Speculative Decode (12L target / 1L draft, `gamma = 8`) | `449.97` tok/s vs `278.70` tok/s | **`1.61x`** (`exact_match: true`) |
+| `.bf158` Lazy-Verified Cold `mmap` Load | `912.54` us | — |
+| KV-Cache Prefix Fork Bytes Copied | `0` bytes | — |
+| TTT Step Latency (5,000 steps bounded) | `0.2684` us (`rollback_exact: true`) | — |
+| Merkle Receipt Verify / 500-Trial Tamper Detection | `5.6217` us / `1.0000` (`100%`) | — |
 
 ## Verification (8 Gates)
-
-Run the full contract (micro-cell line limit, zero-slop scan, strict `-Wall -Wextra -Werror` builds across Release/ASan+UBSan/TSan/shared-lib/bench, hostile `.bf158` fuzzer, concurrency race check, 0-bit parity, Python/HTTP E2E, and hardware benchmark invariant validation):
 
 ```bash
 ./scripts/verify.sh
 ```
 
+Enforces micro-cell law (`<= 300` lines/file), zero-slop scan, `-std=c++20 -Wall -Wextra -Werror` across Release/ASan+UBSan/TSan/shared-lib/bench, 1,000-case hostile `.bf158` fuzzing, 1,000-case differential cross-backend property fuzzing, TSan concurrency checks, Python/HTTP multilingual E2E tests, and strict hardware roofline regression floors.
+
 ## CLI & Verifiable Local HTTP Server
 
 ```bash
-# Hardware capabilities
 python3 -m runtime.bitflow.cli caps
-
-# Deterministic generation with cryptographic Merkle receipt
-python3 -m runtime.bitflow.cli generate --prompt 1,2,3 --max-tokens 8 --backend neon
-
-# Bounded TTT adaptation + exact rollback proof
+python3 -m runtime.bitflow.cli generate --text "Hello مرحبا BitFlow-158" --max-tokens 8 --backend mt --speculative
 python3 -m runtime.bitflow.cli ttt --steps 4
-
-# Start OpenAI-compatible verifiable local server
 python3 -m runtime.bitflow.cli serve --host 127.0.0.1 --port 8080
 ```
 
