@@ -80,22 +80,29 @@ Sha256Digest compute_model_hash(const TernaryTransformer& model) {
   return h.finalize();
 }
 
-Sha256Digest compute_merkle_root(const std::vector<Sha256Digest>& leaves) {
-  if (leaves.empty()) {
-    return Sha256::hash(nullptr, 0);
-  }
-  std::vector<Sha256Digest> level = leaves;
-  while (level.size() > 1) {
-    std::vector<Sha256Digest> next;
-    next.reserve((level.size() + 1) / 2);
-    for (std::size_t i = 0; i < level.size(); i += 2) {
-      const auto& left = level[i];
-      const auto& right = (i + 1 < level.size()) ? level[i + 1] : level[i];
-      next.push_back(hash_pair(left, right));
+Sha256Digest merkle_root_span(Sha256Digest* buf, std::size_t n) noexcept {
+  if (n == 0) return Sha256::hash(nullptr, 0);
+  while (n > 1) {
+    const std::size_t next_n = (n + 1) / 2;
+    for (std::size_t i = 0; i < n; i += 2) {
+      const auto& left = buf[i];
+      const auto& right = (i + 1 < n) ? buf[i + 1] : buf[i];
+      buf[i / 2] = hash_pair(left, right);
     }
-    level = std::move(next);
+    n = next_n;
   }
-  return level[0];
+  return buf[0];
+}
+
+Sha256Digest compute_merkle_root(const std::vector<Sha256Digest>& leaves) {
+  if (leaves.empty()) return Sha256::hash(nullptr, 0);
+  if (leaves.size() <= 64u) {
+    Sha256Digest buf[64];
+    for (std::size_t i = 0; i < leaves.size(); ++i) buf[i] = leaves[i];
+    return merkle_root_span(buf, leaves.size());
+  }
+  std::vector<Sha256Digest> buf = leaves;
+  return merkle_root_span(buf.data(), buf.size());
 }
 
 MerkleReceipt build_receipt(const TernaryTransformer& model,
@@ -130,15 +137,25 @@ MerkleReceipt build_receipt(const TernaryTransformer& model,
 }
 
 StatusCode verify_receipt(const MerkleReceipt& receipt) noexcept {
+  const std::size_t total = 3 + receipt.layer_hashes.size();
+  if (total <= 64u) {
+    Sha256Digest leaves[64];
+    std::size_t k = 0;
+    leaves[k++] = receipt.model_hash;
+    leaves[k++] = receipt.input_tokens_hash;
+    for (const auto& lh : receipt.layer_hashes) leaves[k++] = lh;
+    leaves[k++] = receipt.output_logits_hash;
+    const Sha256Digest expected = merkle_root_span(leaves, k);
+    return (expected == receipt.merkle_root) ? StatusCode::kOk
+                                             : StatusCode::kTamperDetected;
+  }
   std::vector<Sha256Digest> leaves;
-  leaves.reserve(3 + receipt.layer_hashes.size());
+  leaves.reserve(total);
   leaves.push_back(receipt.model_hash);
   leaves.push_back(receipt.input_tokens_hash);
-  for (const auto& lh : receipt.layer_hashes) {
-    leaves.push_back(lh);
-  }
+  for (const auto& lh : receipt.layer_hashes) leaves.push_back(lh);
   leaves.push_back(receipt.output_logits_hash);
-  const Sha256Digest expected = compute_merkle_root(leaves);
+  const Sha256Digest expected = merkle_root_span(leaves.data(), leaves.size());
   return (expected == receipt.merkle_root) ? StatusCode::kOk
                                            : StatusCode::kTamperDetected;
 }

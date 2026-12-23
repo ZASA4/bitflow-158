@@ -1,7 +1,12 @@
 #include "bitflow/sha256.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
+
+#if defined(__ARM_FEATURE_SHA2)
+#include <arm_neon.h>
+#endif
 
 namespace bitflow {
 
@@ -22,9 +27,11 @@ inline constexpr std::array<uint32_t, 64> kRoundK = {
     0x682e6ff3u, 0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
     0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u};
 
+#if !defined(__ARM_FEATURE_SHA2)
 inline uint32_t rotr(uint32_t x, uint32_t n) noexcept {
   return (x >> n) | (x << (32u - n));
 }
+#endif
 
 inline int hex_nibble(char c) noexcept {
   if (c >= '0' && c <= '9') return c - '0';
@@ -47,6 +54,59 @@ Sha256::Sha256() noexcept {
 }
 
 void Sha256::compress(const uint8_t block[64]) noexcept {
+#if defined(__ARM_FEATURE_SHA2)
+  uint32x4_t abcd = vld1q_u32(state_ + 0);
+  uint32x4_t efgh = vld1q_u32(state_ + 4);
+  const uint32x4_t abcd_save = abcd;
+  const uint32x4_t efgh_save = efgh;
+
+  uint32x4_t msg0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block + 0)));
+  uint32x4_t msg1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block + 16)));
+  uint32x4_t msg2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block + 32)));
+  uint32x4_t msg3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block + 48)));
+
+  auto round4 = [&](uint32x4_t m, std::size_t k_off) {
+    const uint32x4_t wk = vaddq_u32(m, vld1q_u32(kRoundK.data() + k_off));
+    const uint32x4_t tmp = abcd;
+    abcd = vsha256hq_u32(abcd, efgh, wk);
+    efgh = vsha256h2q_u32(efgh, tmp, wk);
+  };
+
+  round4(msg0, 0);
+  round4(msg1, 4);
+  round4(msg2, 8);
+  round4(msg3, 12);
+
+  msg0 = vsha256su1q_u32(vsha256su0q_u32(msg0, msg1), msg2, msg3);
+  round4(msg0, 16);
+  msg1 = vsha256su1q_u32(vsha256su0q_u32(msg1, msg2), msg3, msg0);
+  round4(msg1, 20);
+  msg2 = vsha256su1q_u32(vsha256su0q_u32(msg2, msg3), msg0, msg1);
+  round4(msg2, 24);
+  msg3 = vsha256su1q_u32(vsha256su0q_u32(msg3, msg0), msg1, msg2);
+  round4(msg3, 28);
+
+  msg0 = vsha256su1q_u32(vsha256su0q_u32(msg0, msg1), msg2, msg3);
+  round4(msg0, 32);
+  msg1 = vsha256su1q_u32(vsha256su0q_u32(msg1, msg2), msg3, msg0);
+  round4(msg1, 36);
+  msg2 = vsha256su1q_u32(vsha256su0q_u32(msg2, msg3), msg0, msg1);
+  round4(msg2, 40);
+  msg3 = vsha256su1q_u32(vsha256su0q_u32(msg3, msg0), msg1, msg2);
+  round4(msg3, 44);
+
+  msg0 = vsha256su1q_u32(vsha256su0q_u32(msg0, msg1), msg2, msg3);
+  round4(msg0, 48);
+  msg1 = vsha256su1q_u32(vsha256su0q_u32(msg1, msg2), msg3, msg0);
+  round4(msg1, 52);
+  msg2 = vsha256su1q_u32(vsha256su0q_u32(msg2, msg3), msg0, msg1);
+  round4(msg2, 56);
+  msg3 = vsha256su1q_u32(vsha256su0q_u32(msg3, msg0), msg1, msg2);
+  round4(msg3, 60);
+
+  vst1q_u32(state_ + 0, vaddq_u32(abcd, abcd_save));
+  vst1q_u32(state_ + 4, vaddq_u32(efgh, efgh_save));
+#else
   uint32_t w[64];
   for (std::size_t i = 0; i < 16; ++i) {
     w[i] = (static_cast<uint32_t>(block[i * 4]) << 24) |
@@ -68,23 +128,12 @@ void Sha256::compress(const uint8_t block[64]) noexcept {
     const uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
     const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
     const uint32_t t2 = S0 + maj;
-    h = g;
-    g = f;
-    f = e;
-    e = d + t1;
-    d = c;
-    c = b;
-    b = a;
-    a = t1 + t2;
+    h = g; g = f; f = e; e = d + t1;
+    d = c; c = b; b = a; a = t1 + t2;
   }
-  state_[0] += a;
-  state_[1] += b;
-  state_[2] += c;
-  state_[3] += d;
-  state_[4] += e;
-  state_[5] += f;
-  state_[6] += g;
-  state_[7] += h;
+  state_[0] += a; state_[1] += b; state_[2] += c; state_[3] += d;
+  state_[4] += e; state_[5] += f; state_[6] += g; state_[7] += h;
+#endif
 }
 
 void Sha256::update(const uint8_t* data, std::size_t len) noexcept {
@@ -96,10 +145,7 @@ void Sha256::update(const uint8_t* data, std::size_t len) noexcept {
     std::memcpy(buffer_ + buf_len_, data, take);
     buf_len_ += take;
     off += take;
-    if (buf_len_ == 64) {
-      compress(buffer_);
-      buf_len_ = 0;
-    }
+    if (buf_len_ == 64) { compress(buffer_); buf_len_ = 0; }
   }
   while (off + 64 <= len) {
     compress(data + off);
@@ -129,7 +175,7 @@ Sha256Digest Sha256::finalize() noexcept {
   compress(buffer_);
   Sha256Digest out{};
   for (std::size_t i = 0; i < 8; ++i) {
-    out[i * 4] = static_cast<uint8_t>((state_[i] >> 24) & 0xFFu);
+    out[i * 4 + 0] = static_cast<uint8_t>((state_[i] >> 24) & 0xFFu);
     out[i * 4 + 1] = static_cast<uint8_t>((state_[i] >> 16) & 0xFFu);
     out[i * 4 + 2] = static_cast<uint8_t>((state_[i] >> 8) & 0xFFu);
     out[i * 4 + 3] = static_cast<uint8_t>(state_[i] & 0xFFu);

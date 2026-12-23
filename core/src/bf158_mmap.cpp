@@ -87,6 +87,15 @@ StatusCode Bf158MmapFile::verify_payload() const noexcept {
   return bf158_verify_payload_buffer(base_, size_, tensors_);
 }
 
+StatusCode Bf158MmapFile::verify_full_integrity(
+    Sha256Digest* out_digest) const noexcept {
+  if (!base_) return StatusCode::kUnavailable;
+  const StatusCode st = bf158_verify_payload_buffer(base_, size_, tensors_);
+  if (st != StatusCode::kOk) return st;
+  if (out_digest) *out_digest = Sha256::hash(base_, size_);
+  return StatusCode::kOk;
+}
+
 const Bf158TensorView* Bf158MmapFile::find_tensor(
     const std::string& name) const noexcept {
   for (const auto& t : tensors_) {

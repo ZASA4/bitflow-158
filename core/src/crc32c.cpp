@@ -1,6 +1,7 @@
 #include "bitflow/crc32c.hpp"
 
 #include <array>
+#include <cstring>
 
 #if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
 #include <arm_acle.h>
@@ -40,10 +41,7 @@ uint32_t crc32c_update(uint32_t seed, const uint8_t* data,
 #if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
   while (i + 8 <= len) {
     uint64_t word = 0;
-    for (int k = 0; k < 8; ++k) {
-      word |= static_cast<uint64_t>(data[i + static_cast<std::size_t>(k)])
-              << (8 * k);
-    }
+    std::memcpy(&word, data + i, 8);
     c = __crc32cd(c, word);
     i += 8;
   }

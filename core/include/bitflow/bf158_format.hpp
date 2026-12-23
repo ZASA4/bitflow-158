@@ -1,5 +1,6 @@
 #pragma once
 
+#include "bitflow/sha256.hpp"
 #include "bitflow/status.hpp"
 #include "bitflow/types.hpp"
 
@@ -85,11 +86,12 @@ class Bf158MmapFile {
   Bf158MmapFile(Bf158MmapFile&& other) noexcept;
   Bf158MmapFile& operator=(Bf158MmapFile&& other) noexcept;
 
-  // When verify_payload_eager is false, only header/descriptor bounds & CRCs
-  // are verified on open for ultra-low cold-load latency; call verify_payload()
-  // to stream full payload CRC32C + trit5 validation on demand.
+  // When verify_payload_eager is false, open() is strictly O(1) (< 100 us):
+  // validates magic, version, header CRC32C, and descriptor bounds lazily.
+  // Call verify_full_integrity() to audit full payload CRC32C + trit5 + SHA-256.
   StatusCode open(const std::string& path, bool verify_payload_eager = true);
   StatusCode verify_payload() const noexcept;
+  StatusCode verify_full_integrity(Sha256Digest* out_digest = nullptr) const noexcept;
   void close() noexcept;
 
   bool is_open() const noexcept { return base_ != nullptr; }

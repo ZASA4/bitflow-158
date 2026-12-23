@@ -49,6 +49,12 @@ BF_TEST(bf158_write_mmap_roundtrip_and_tile16_lazy) {
   BF_CHECK(!mmap_file.payload_verified());
   BF_CHECK_EQ(static_cast<uint32_t>(mmap_file.verify_payload()),
               static_cast<uint32_t>(bitflow::StatusCode::kOk));
+  bitflow::Sha256Digest digest{};
+  BF_CHECK_EQ(static_cast<uint32_t>(mmap_file.verify_full_integrity(&digest)),
+              static_cast<uint32_t>(bitflow::StatusCode::kOk));
+  bool any_nz = false;
+  for (uint8_t b : digest) any_nz |= (b != 0u);
+  BF_CHECK(any_nz);
   const auto* wt = mmap_file.find_tensor("layer0.wq_t16");
   BF_CHECK(wt != nullptr);
   BF_CHECK_EQ(static_cast<uint32_t>(wt->layout),

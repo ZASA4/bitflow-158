@@ -15,6 +15,10 @@ BF_TEST(sha256_nist_official_vectors) {
   BF_CHECK_EQ(bitflow::Sha256::to_hex(bitflow::Sha256::hash(
                   "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
               std::string("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"));
+  // 1 MiB repeated 'a' (NIST FIPS 180-4 long message vector).
+  const std::string million_a(1000000u, 'a');
+  BF_CHECK_EQ(bitflow::Sha256::to_hex(bitflow::Sha256::hash(million_a)),
+              std::string("cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"));
 }
 
 BF_TEST(merkle_receipt_200_single_bit_tamper_trials) {
