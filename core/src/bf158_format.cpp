@@ -1,5 +1,6 @@
 #include "bitflow/bf158_format.hpp"
 #include "bitflow/crc32c.hpp"
+#include "bitflow/tile_layout.hpp"
 #include "bitflow/trit5.hpp"
 
 #include <cstring>
@@ -55,7 +56,9 @@ StatusCode bf158_serialize(uint32_t arch_flags,
     }
     if (t.dtype == TensorDtype::kTrit5) {
       const uint64_t expected =
-          static_cast<uint64_t>(t.rows) * packed_row_bytes(t.cols);
+          (t.layout == TensorLayout::kTile16)
+              ? static_cast<uint64_t>(tile16_byte_size(t.rows, t.cols))
+              : static_cast<uint64_t>(t.rows) * packed_row_bytes(t.cols);
       if (t.data.size() != expected) return StatusCode::kInvalidArg;
       if (validate_trit5_buffer(t.data.data(), t.data.size()) !=
           StatusCode::kOk) {
@@ -74,6 +77,7 @@ StatusCode bf158_serialize(uint32_t arch_flags,
     d.dtype = static_cast<uint32_t>(t.dtype);
     d.rows = t.rows;
     d.cols = t.cols;
+    d.layout = static_cast<uint32_t>(t.layout);
     d.data_offset = cursor;
     d.data_bytes = t.data.size();
     descs[i] = d;
@@ -125,38 +129,14 @@ StatusCode bf158_write_file(const std::string& path, uint32_t arch_flags,
   return ofs.good() ? StatusCode::kOk : StatusCode::kIoError;
 }
 
-StatusCode bf158_validate_buffer(const uint8_t* data, std::size_t size,
-                                 uint32_t& out_arch_flags,
-                                 std::vector<Bf158TensorView>& out_tensors) {
-  out_tensors.clear();
-  if (data == nullptr || size < sizeof(Bf158Header)) {
-    return StatusCode::kCorruptFormat;
-  }
+StatusCode bf158_verify_payload_buffer(
+    const uint8_t* data, std::size_t size,
+    const std::vector<Bf158TensorView>& tensors) noexcept {
+  if (!data || size < sizeof(Bf158Header)) return StatusCode::kCorruptFormat;
   Bf158Header hdr{};
   std::memcpy(&hdr, data, sizeof(Bf158Header));
-  if (std::memcmp(hdr.magic, kBf158Magic, sizeof(kBf158Magic)) != 0 ||
-      hdr.version != kBf158Version || hdr.tensor_count > kBf158MaxTensors) {
-    return StatusCode::kCorruptFormat;
-  }
-  if (compute_header_crc(hdr) != hdr.header_crc32c) {
-    return StatusCode::kChecksumMismatch;
-  }
-  if ((hdr.payload_offset % kCacheLine) != 0) {
-    return StatusCode::kCorruptFormat;
-  }
-
-  uint64_t table_bytes = 0;
-  uint64_t min_payload_off = 0;
-  uint64_t total_end = 0;
-  if (!checked_mul_u64(hdr.tensor_count, sizeof(Bf158TensorDesc),
-                       table_bytes) ||
-      !checked_add_u64(sizeof(Bf158Header), table_bytes, min_payload_off) ||
-      !checked_add_u64(hdr.payload_offset, hdr.payload_size, total_end)) {
-    return StatusCode::kOverflow;
-  }
-  if (hdr.payload_offset < min_payload_off || total_end > size) {
-    return StatusCode::kCorruptFormat;
-  }
+  const uint64_t table_bytes =
+      static_cast<uint64_t>(hdr.tensor_count) * sizeof(Bf158TensorDesc);
   uint32_t actual_pcrc = 0;
   if (table_bytes > 0) {
     actual_pcrc = crc32c_update(actual_pcrc, data + sizeof(Bf158Header),
@@ -166,8 +146,42 @@ StatusCode bf158_validate_buffer(const uint8_t* data, std::size_t size,
     actual_pcrc = crc32c_update(actual_pcrc, data + hdr.payload_offset,
                                 static_cast<std::size_t>(hdr.payload_size));
   }
-  if (actual_pcrc != hdr.payload_crc32c) {
+  if (actual_pcrc != hdr.payload_crc32c) return StatusCode::kChecksumMismatch;
+  for (const auto& v : tensors) {
+    if (v.dtype == TensorDtype::kTrit5) {
+      if (validate_trit5_buffer(v.data, v.data_bytes) != StatusCode::kOk) {
+        return StatusCode::kInvalidEncoding;
+      }
+    }
+  }
+  return StatusCode::kOk;
+}
+
+StatusCode bf158_validate_buffer(const uint8_t* data, std::size_t size,
+                                 uint32_t& out_arch_flags,
+                                 std::vector<Bf158TensorView>& out_tensors,
+                                 bool verify_payload_eager) {
+  out_tensors.clear();
+  if (!data || size < sizeof(Bf158Header)) return StatusCode::kCorruptFormat;
+  Bf158Header hdr{};
+  std::memcpy(&hdr, data, sizeof(Bf158Header));
+  if (std::memcmp(hdr.magic, kBf158Magic, sizeof(kBf158Magic)) != 0 ||
+      hdr.version != kBf158Version || hdr.tensor_count > kBf158MaxTensors) {
+    return StatusCode::kCorruptFormat;
+  }
+  if (compute_header_crc(hdr) != hdr.header_crc32c) {
     return StatusCode::kChecksumMismatch;
+  }
+  if ((hdr.payload_offset % kCacheLine) != 0) return StatusCode::kCorruptFormat;
+
+  uint64_t table_bytes = 0, min_payload_off = 0, total_end = 0;
+  if (!checked_mul_u64(hdr.tensor_count, sizeof(Bf158TensorDesc), table_bytes) ||
+      !checked_add_u64(sizeof(Bf158Header), table_bytes, min_payload_off) ||
+      !checked_add_u64(hdr.payload_offset, hdr.payload_size, total_end)) {
+    return StatusCode::kOverflow;
+  }
+  if (hdr.payload_offset < min_payload_off || total_end > size) {
+    return StatusCode::kCorruptFormat;
   }
 
   out_tensors.reserve(hdr.tensor_count);
@@ -176,7 +190,7 @@ StatusCode bf158_validate_buffer(const uint8_t* data, std::size_t size,
     std::memcpy(&d, data + sizeof(Bf158Header) + i * sizeof(Bf158TensorDesc),
                 sizeof(Bf158TensorDesc));
     if (d.name[0] == '\0' || d.name[sizeof(d.name) - 1] != '\0' ||
-        (d.data_offset % kCacheLine) != 0) {
+        (d.data_offset % kCacheLine) != 0 || d.layout > 1u) {
       return StatusCode::kCorruptFormat;
     }
     uint64_t end_rel = 0;
@@ -184,22 +198,22 @@ StatusCode bf158_validate_buffer(const uint8_t* data, std::size_t size,
         end_rel > hdr.payload_size) {
       return StatusCode::kOutOfRange;
     }
-
-    const uint8_t* tptr = data + hdr.payload_offset + d.data_offset;
     const auto dtype = static_cast<TensorDtype>(d.dtype);
+    const auto layout = static_cast<TensorLayout>(d.layout);
     if (dtype == TensorDtype::kTrit5) {
       uint64_t expect = 0;
-      if (!checked_mul_u64(d.rows, packed_row_bytes(d.cols), expect) ||
-          d.data_bytes != expect) {
-        return StatusCode::kCorruptFormat;
+      if (layout == TensorLayout::kTile16) {
+        uint64_t tk = 0;
+        if (!checked_mul_u64(tile16_row_tiles(d.rows), packed_row_bytes(d.cols), tk) ||
+            !checked_mul_u64(tk, kTileRows, expect)) {
+          return StatusCode::kOverflow;
+        }
+      } else if (!checked_mul_u64(d.rows, packed_row_bytes(d.cols), expect)) {
+        return StatusCode::kOverflow;
       }
-      if (validate_trit5_buffer(tptr, static_cast<std::size_t>(d.data_bytes)) !=
-          StatusCode::kOk) {
-        return StatusCode::kInvalidEncoding;
-      }
+      if (d.data_bytes != expect) return StatusCode::kCorruptFormat;
     } else if (dtype == TensorDtype::kQ16) {
-      uint64_t elems = 0;
-      uint64_t expect = 0;
+      uint64_t elems = 0, expect = 0;
       if (!checked_mul_u64(d.rows, d.cols, elems) ||
           !checked_mul_u64(elems, 4u, expect) || d.data_bytes != expect) {
         return StatusCode::kCorruptFormat;
@@ -207,11 +221,16 @@ StatusCode bf158_validate_buffer(const uint8_t* data, std::size_t size,
     } else {
       return StatusCode::kCorruptFormat;
     }
-
-    out_tensors.push_back(
-        {d.name, dtype, d.rows, d.cols, tptr, static_cast<std::size_t>(d.data_bytes)});
+    out_tensors.push_back({d.name, dtype, d.rows, d.cols,
+                           data + hdr.payload_offset + d.data_offset,
+                           static_cast<std::size_t>(d.data_bytes), layout});
   }
 
+  if (verify_payload_eager) {
+    const StatusCode pst =
+        bf158_verify_payload_buffer(data, size, out_tensors);
+    if (pst != StatusCode::kOk) return pst;
+  }
   out_arch_flags = hdr.arch_flags;
   return StatusCode::kOk;
 }

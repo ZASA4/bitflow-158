@@ -19,6 +19,11 @@ enum class TensorDtype : uint32_t {
   kQ16 = 2,
 };
 
+enum class TensorLayout : uint32_t {
+  kRowMajor = 0,
+  kTile16 = 1,
+};
+
 struct alignas(kCacheLine) Bf158Header {
   uint8_t magic[8];
   uint32_t version;
@@ -38,7 +43,7 @@ struct alignas(kCacheLine) Bf158TensorDesc {
   uint32_t dtype;
   uint32_t rows;
   uint32_t cols;
-  uint32_t reserved;
+  uint32_t layout;  // TensorLayout (0 = row-major, 1 = TILE16)
   uint64_t data_offset;
   uint64_t data_bytes;
 };
@@ -50,6 +55,7 @@ struct Bf158WriteTensor {
   uint32_t rows = 0;
   uint32_t cols = 0;
   std::vector<uint8_t> data;
+  TensorLayout layout = TensorLayout::kRowMajor;
 };
 
 struct Bf158TensorView {
@@ -59,6 +65,7 @@ struct Bf158TensorView {
   uint32_t cols = 0;
   const uint8_t* data = nullptr;
   std::size_t data_bytes = 0;
+  TensorLayout layout = TensorLayout::kRowMajor;
 };
 
 StatusCode bf158_write_file(const std::string& path, uint32_t arch_flags,
@@ -78,10 +85,15 @@ class Bf158MmapFile {
   Bf158MmapFile(Bf158MmapFile&& other) noexcept;
   Bf158MmapFile& operator=(Bf158MmapFile&& other) noexcept;
 
-  StatusCode open(const std::string& path);
+  // When verify_payload_eager is false, only header/descriptor bounds & CRCs
+  // are verified on open for ultra-low cold-load latency; call verify_payload()
+  // to stream full payload CRC32C + trit5 validation on demand.
+  StatusCode open(const std::string& path, bool verify_payload_eager = true);
+  StatusCode verify_payload() const noexcept;
   void close() noexcept;
 
   bool is_open() const noexcept { return base_ != nullptr; }
+  bool payload_verified() const noexcept { return payload_verified_; }
   const uint8_t* raw_bytes() const noexcept { return base_; }
   std::size_t file_size() const noexcept { return size_; }
   uint32_t arch_flags() const noexcept { return arch_flags_; }
@@ -95,12 +107,17 @@ class Bf158MmapFile {
   std::size_t size_ = 0;
   int fd_ = -1;
   uint32_t arch_flags_ = 0;
+  bool payload_verified_ = false;
   std::vector<Bf158TensorView> tensors_;
 };
 
-// Pure in-memory validator used by both mmap loader and hostile fuzzer.
 StatusCode bf158_validate_buffer(const uint8_t* data, std::size_t size,
                                  uint32_t& out_arch_flags,
-                                 std::vector<Bf158TensorView>& out_tensors);
+                                 std::vector<Bf158TensorView>& out_tensors,
+                                 bool verify_payload_eager = true);
+
+StatusCode bf158_verify_payload_buffer(
+    const uint8_t* data, std::size_t size,
+    const std::vector<Bf158TensorView>& tensors) noexcept;
 
 }  // namespace bitflow
