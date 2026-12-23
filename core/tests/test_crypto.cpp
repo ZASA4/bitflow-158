@@ -49,10 +49,10 @@ BF_TEST(merkle_receipt_200_single_bit_tamper_trials) {
   BF_CHECK_EQ(static_cast<uint32_t>(bitflow::verify_receipt(parsed)),
               static_cast<uint32_t>(bitflow::StatusCode::kOk));
 
-  // 200 single-bit tamper trials must achieve 100% detection.
+  // 500 single-bit tamper trials must achieve 100% detection.
   std::mt19937 rng(0xBADB175u);
   int detected = 0;
-  for (int t = 0; t < 200; ++t) {
+  for (int t = 0; t < 500; ++t) {
     auto mutant = receipt;
     const uint8_t bit = static_cast<uint8_t>(1u << (rng() % 8u));
     const std::size_t idx = rng() % 32u;
@@ -67,5 +67,5 @@ BF_TEST(merkle_receipt_200_single_bit_tamper_trials) {
       ++detected;
     }
   }
-  BF_CHECK_EQ(detected, 200);
+  BF_CHECK_EQ(detected, 500);
 }
