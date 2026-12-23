@@ -115,4 +115,19 @@ def load_cdll(lib_path: str | None = None) -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_double), cp, sz,
     ]
     lib.bf158_generate_text.restype = i32
+    lib.bf158_convert_safetensors.argtypes = [
+        cp, cp, ctypes.POINTER(u64), ctypes.POINTER(u64),
+    ]
+    lib.bf158_convert_safetensors.restype = i32
+    cb_type = ctypes.CFUNCTYPE(i32, u32, cp, sz, vp)
+    lib.bf158_generate_stream.argtypes = [
+        vp, cp, sz, u32, i32, u64, cb_type, vp,
+        ctypes.POINTER(ctypes.c_double), cp, sz,
+    ]
+    lib.bf158_generate_stream.restype = i32
     return lib
+
+
+TOKEN_CB_TYPE = ctypes.CFUNCTYPE(
+    ctypes.c_int32, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p
+)

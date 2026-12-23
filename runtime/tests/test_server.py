@@ -93,6 +93,36 @@ class TestHttpServer(unittest.TestCase):
         self.assertTrue(rb["rolled_back"])
         self.assertEqual(rb["model_hash"], initial_hash)
 
+    def test_sse_streaming_utf8_and_receipt(self) -> None:
+        data = json.dumps(
+            {
+                "messages": [{"role": "user", "content": "Hello مرحبا"}],
+                "max_tokens": 5,
+                "stream": True,
+                "backend": "neon",
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self.base}/v1/chat/completions",
+            data=data,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertIn("text/event-stream", resp.headers.get("Content-Type", ""))
+            raw = resp.read().decode("utf-8")
+        events = [
+            line[6:] for line in raw.splitlines() if line.startswith("data: ")
+        ]
+        self.assertEqual(events[-1], "[DONE]")
+        final_evt = json.loads(events[-2])
+        self.assertEqual(len(final_evt["tokens"]), 5)
+        self.assertGreater(final_evt["tokens_per_sec"], 0.0)
+        code, ver = self._post("/v1/verify", {"merkle_receipt": final_evt["merkle_receipt"]})
+        self.assertEqual(code, 200)
+        self.assertTrue(ver["verified"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -62,6 +62,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--port", type=int, default=8080)
     p_srv.add_argument("--model", default=None)
 
+    p_cvt = sub.add_parser("convert", help="Convert .safetensors to .bf158 TILE16")
+    p_cvt.add_argument("--in", dest="in_path", required=True, help="Input .safetensors path")
+    p_cvt.add_argument("--out", dest="out_path", required=True, help="Output .bf158 path")
+
     return parser
 
 
@@ -157,6 +161,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             ok = eng.verify_receipt(raw)
             print(json.dumps({"verified": ok}))
             return 0 if ok else 2
+
+    if args.command == "convert":
+        stats = BitFlowEngine.convert_safetensors(args.in_path, args.out_path)
+        print(json.dumps({"in": args.in_path, "out": args.out_path, **stats}, indent=2))
+        return 0
 
     if args.command == "serve":
         from .server import create_server

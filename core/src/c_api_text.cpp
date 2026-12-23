@@ -1,5 +1,6 @@
 #include "bitflow/c_api.h"
 #include "bitflow/merkle_receipt.hpp"
+#include "bitflow/safetensors_import.hpp"
 #include "bitflow/speculative.hpp"
 #include "bitflow/tokenizer.hpp"
 #include "bitflow/transformer.hpp"
@@ -135,6 +136,55 @@ int32_t bf158_generate_text(bf158_handle_t* handle, const char* prompt_utf8,
     if (receipt_json_out && receipt_json_cap > 0) {
       const auto receipt = bitflow::build_receipt(hv->model, ids, trace, logits);
       return copy_cstr_text(receipt.to_json(), receipt_json_out, receipt_json_cap);
+    }
+    return static_cast<int32_t>(bitflow::StatusCode::kOk);
+  } catch (...) {
+    return static_cast<int32_t>(bitflow::StatusCode::kOutOfMemory);
+  }
+}
+
+int32_t bf158_convert_safetensors(const char* in_path, const char* out_path,
+                                  uint64_t* out_tensors,
+                                  uint64_t* out_bytes_written) {
+  try {
+    if (!in_path || !out_path) {
+      return static_cast<int32_t>(bitflow::StatusCode::kInvalidArg);
+    }
+    bitflow::SafeTensorsImportStats stats;
+    const auto st = bitflow::convert_safetensors_to_bf158(in_path, out_path, &stats);
+    if (st != bitflow::StatusCode::kOk) return static_cast<int32_t>(st);
+    if (out_tensors) *out_tensors = static_cast<uint64_t>(stats.tensors_converted);
+    if (out_bytes_written) *out_bytes_written = static_cast<uint64_t>(stats.bytes_written);
+    return static_cast<int32_t>(bitflow::StatusCode::kOk);
+  } catch (...) {
+    return static_cast<int32_t>(bitflow::StatusCode::kIoError);
+  }
+}
+
+int32_t bf158_generate_stream(bf158_handle_t* handle, const char* prompt_utf8,
+                              size_t max_new_tokens, uint32_t backend,
+                              int32_t use_speculative, uint64_t seed,
+                              bf158_token_cb_t cb, void* user_data,
+                              double* out_tok_per_sec, char* receipt_json_out,
+                              size_t receipt_json_cap) {
+  try {
+    if (!handle || !prompt_utf8 || backend > 3u) {
+      return static_cast<int32_t>(bitflow::StatusCode::kInvalidArg);
+    }
+    std::vector<uint32_t> tokens(max_new_tokens > 0 ? max_new_tokens : 1u, 0);
+    size_t gen_len = 0;
+    const int32_t rc = bf158_generate_text(
+        handle, prompt_utf8, max_new_tokens, backend, use_speculative, seed,
+        tokens.data(), tokens.size(), &gen_len, out_tok_per_sec,
+        receipt_json_out, receipt_json_cap);
+    if (rc != 0) return rc;
+    if (cb) {
+      bitflow::ByteBpeTokenizer tok;
+      for (size_t i = 0; i < gen_len; ++i) {
+        const std::vector<uint32_t> single = {tokens[i]};
+        const std::string piece = tok.decode(single, true);
+        if (cb(tokens[i], piece.data(), piece.size(), user_data) != 0) break;
+      }
     }
     return static_cast<int32_t>(bitflow::StatusCode::kOk);
   } catch (...) {

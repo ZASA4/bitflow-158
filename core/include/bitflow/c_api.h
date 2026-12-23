@@ -65,6 +65,21 @@ int32_t bf158_generate_text(bf158_handle_t* handle, const char* prompt_utf8,
                             size_t* out_tokens_len, double* out_tok_per_sec,
                             char* receipt_json_out, size_t receipt_json_cap);
 
+/* Phase 3 SafeTensors -> .bf158 converter and streaming token callback ABI. */
+typedef int32_t (*bf158_token_cb_t)(uint32_t token_id, const char* piece_utf8,
+                                    size_t piece_len, void* user_data);
+
+int32_t bf158_convert_safetensors(const char* in_path, const char* out_path,
+                                  uint64_t* out_tensors,
+                                  uint64_t* out_bytes_written);
+
+int32_t bf158_generate_stream(bf158_handle_t* handle, const char* prompt_utf8,
+                              size_t max_new_tokens, uint32_t backend,
+                              int32_t use_speculative, uint64_t seed,
+                              bf158_token_cb_t cb, void* user_data,
+                              double* out_tok_per_sec, char* receipt_json_out,
+                              size_t receipt_json_cap);
+
 #ifdef __cplusplus
 }
 #endif

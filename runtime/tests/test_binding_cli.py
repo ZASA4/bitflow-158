@@ -80,6 +80,31 @@ class TestBindingAndCli(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertFalse(json.loads(buf.getvalue())["verified"])
 
+    def test_cli_convert_safetensors_roundtrip(self) -> None:
+        import os
+        import struct
+        import tempfile
+
+        payload = struct.pack("<6f", -1.0, 0.0, 1.0, 0.9, -0.95, 0.05)
+        hdr = json.dumps(
+            {"w0": {"dtype": "F32", "shape": [2, 3], "data_offsets": [0, len(payload)]}}
+        ).encode("utf-8")
+        with tempfile.TemporaryDirectory() as td:
+            in_p = os.path.join(td, "m.safetensors")
+            out_p = os.path.join(td, "m.bf158")
+            with open(in_p, "wb") as f:
+                f.write(struct.pack("<Q", len(hdr)))
+                f.write(hdr)
+                f.write(payload)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli_main(["convert", "--in", in_p, "--out", out_p])
+            self.assertEqual(rc, 0)
+            res = json.loads(buf.getvalue())
+            self.assertEqual(res["tensors_converted"], 1)
+            self.assertGreater(res["bytes_written"], 64)
+            self.assertTrue(os.path.isfile(out_p))
+
 
 if __name__ == "__main__":
     unittest.main()

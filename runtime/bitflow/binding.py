@@ -11,6 +11,7 @@ from .abi_loader import (
     BACKEND_MT,
     BACKEND_NEON,
     BACKEND_SCALAR,
+    TOKEN_CB_TYPE,
     BitFlowError,
     ModelConfig,
     load_cdll,
@@ -186,3 +187,49 @@ class BitFlowEngine:
             float(tok_s.value),
             json.loads(receipt_buf.value.decode("utf-8")),
         )
+
+    @staticmethod
+    def convert_safetensors(
+        in_path: str, out_path: str, lib_path: str | None = None
+    ) -> dict[str, int]:
+        lib = load_cdll(lib_path)
+        n_tensors = ctypes.c_uint64(0)
+        n_bytes = ctypes.c_uint64(0)
+        rc = lib.bf158_convert_safetensors(
+            in_path.encode("utf-8"),
+            out_path.encode("utf-8"),
+            ctypes.byref(n_tensors),
+            ctypes.byref(n_bytes),
+        )
+        if rc != 0:
+            raise BitFlowError(rc, "convert_safetensors")
+        return {
+            "tensors_converted": int(n_tensors.value),
+            "bytes_written": int(n_bytes.value),
+        }
+
+    def generate_stream(
+        self,
+        prompt_text: str,
+        on_token: Any,
+        max_new_tokens: int = 8,
+        backend: int = BACKEND_NEON,
+        use_speculative: bool = False,
+        seed: int = 0,
+    ) -> tuple[float, dict[str, Any]]:
+        def _trampoline(tok_id: int, piece: bytes | None, length: int, _: Any) -> int:
+            txt = (piece[:length] if piece else b"").decode("utf-8", errors="replace")
+            res = on_token(int(tok_id), txt)
+            return 0 if res is None or bool(res) else 1
+
+        cb = TOKEN_CB_TYPE(_trampoline)
+        tok_s = ctypes.c_double(0.0)
+        receipt_buf = ctypes.create_string_buffer(16384)
+        rc = self._lib.bf158_generate_stream(
+            self._handle, prompt_text.encode("utf-8"), max_new_tokens, backend,
+            1 if use_speculative else 0, seed, cb, None,
+            ctypes.byref(tok_s), receipt_buf, len(receipt_buf),
+        )
+        if rc != 0:
+            raise BitFlowError(rc, "generate_stream")
+        return float(tok_s.value), json.loads(receipt_buf.value.decode("utf-8"))
