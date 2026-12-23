@@ -1,0 +1,74 @@
+"""Unit tests for BitFlow-158 ctypes bindings and CLI."""
+
+from __future__ import annotations
+
+import io
+import json
+import unittest
+from contextlib import redirect_stdout
+
+from runtime.bitflow import (
+    BACKEND_METAL,
+    BACKEND_MT,
+    BACKEND_NEON,
+    BACKEND_SCALAR,
+    BitFlowEngine,
+    ModelConfig,
+)
+from runtime.bitflow.cli import main as cli_main
+
+
+class TestBindingAndCli(unittest.TestCase):
+    def test_cross_backend_zero_bit_parity(self) -> None:
+        cfg = ModelConfig(vocab_size=32, dim=16, hidden_dim=32, n_layers=2)
+        with BitFlowEngine(config=cfg, seed=0x4242) as eng:
+            ref_tok, ref_rec = eng.generate([1, 4, 7], 6, BACKEND_SCALAR)
+            for b in (BACKEND_NEON, BACKEND_MT, BACKEND_METAL):
+                tok, rec = eng.generate([1, 4, 7], 6, b)
+                self.assertEqual(tok, ref_tok)
+                self.assertEqual(rec["merkle_root"], ref_rec["merkle_root"])
+                self.assertTrue(eng.verify_receipt(rec))
+
+    def test_ttt_adapt_and_exact_rollback(self) -> None:
+        cfg = ModelConfig(vocab_size=32, dim=16, hidden_dim=32, n_layers=2)
+        with BitFlowEngine(config=cfg, seed=0x9999) as eng:
+            h0 = eng.model_hash()
+            m = eng.ttt_adapt([3] * cfg.dim, [30] * cfg.vocab_size)
+            self.assertLessEqual(m["max_abs_drift"], 1)
+            eng.ttt_rollback()
+            self.assertEqual(eng.model_hash(), h0)
+
+    def test_cli_caps_generate_ttt_verify(self) -> None:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli_main(["caps"])
+        self.assertEqual(rc, 0)
+        caps = json.loads(buf.getvalue())
+        self.assertIn("arch", caps)
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli_main(["generate", "--prompt", "1,2,3", "--max-tokens", "4"])
+        self.assertEqual(rc, 0)
+        gen = json.loads(buf.getvalue())
+        self.assertTrue(gen["verified"])
+        self.assertEqual(len(gen["tokens"]), 4)
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli_main(["verify", "--receipt", json.dumps(gen["receipt"])])
+        self.assertEqual(rc, 0)
+        self.assertTrue(json.loads(buf.getvalue())["verified"])
+
+        tampered = dict(gen["receipt"])
+        mr = tampered["merkle_root"]
+        tampered["merkle_root"] = ("1" if mr[0] == "0" else "0") + mr[1:]
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli_main(["verify", "--receipt", json.dumps(tampered)])
+        self.assertEqual(rc, 2)
+        self.assertFalse(json.loads(buf.getvalue())["verified"])
+
+
+if __name__ == "__main__":
+    unittest.main()
