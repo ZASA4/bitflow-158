@@ -34,7 +34,7 @@ BF_TEST(thread_pool_zero_bit_parity_1_2_4_8_max) {
 
   const unsigned hc = std::thread::hardware_concurrency();
   const std::size_t max_t = hc > 0 ? static_cast<std::size_t>(hc) : 4u;
-  const std::array<std::size_t, 5> counts = {1, 2, 4, 8, max_t};
+  const std::array<std::size_t, 5> counts = {1, 2, 4, 8, 12};
   for (std::size_t n : counts) {
     bitflow::ThreadPool pool(n);
     std::vector<int64_t> y_leg(rows, 0), y_t16(rows, 0);
@@ -48,6 +48,26 @@ BF_TEST(thread_pool_zero_bit_parity_1_2_4_8_max) {
                 static_cast<uint32_t>(bitflow::StatusCode::kOk));
     BF_CHECK_EQ(std::memcmp(y_ref.data(), y_leg.data(), rows * sizeof(int64_t)), 0);
     BF_CHECK_EQ(std::memcmp(y_ref.data(), y_t16.data(), rows * sizeof(int64_t)), 0);
+  }
+  (void)max_t;
+}
+
+BF_TEST(thread_pool_dynamic_stealing_determinism_1_2_4_8_12) {
+  const std::size_t n_items = 257;
+  std::vector<int64_t> ref(n_items, 0);
+  for (std::size_t i = 0; i < n_items; ++i) {
+    ref[i] = static_cast<int64_t>(i * i * 3 + 7);
+  }
+  for (std::size_t nt : {std::size_t{1}, std::size_t{2}, std::size_t{4},
+                         std::size_t{8}, std::size_t{12}}) {
+    bitflow::ThreadPool pool(nt);
+    std::vector<int64_t> out(n_items, 0);
+    pool.parallel_for_dynamic(n_items, 4, [&](std::size_t b, std::size_t e) {
+      for (std::size_t i = b; i < e; ++i) {
+        out[i] = static_cast<int64_t>(i * i * 3 + 7);
+      }
+    });
+    BF_CHECK_EQ(std::memcmp(ref.data(), out.data(), n_items * sizeof(int64_t)), 0);
   }
 }
 

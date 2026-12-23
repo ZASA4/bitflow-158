@@ -4,7 +4,6 @@
 #include "bitflow/trit5.hpp"
 #include "bitflow/types.hpp"
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -15,11 +14,9 @@ namespace bitflow {
 // For a trit5 byte b in [0, 242]:
 //   q = div9_trit5(b) = (b * 57) >> 9   in [0, 26] (encodes trits t2, t3, t4)
 //   r = b - 9 * q                        in [0, 8]  (encodes trits t0, t1)
-// Little-endian split:
-//   sum27(q) = int16_t(uint16_t(lo27[q]) | (uint16_t(hi27[q]) << 8))
-//   sum9(r)  = int16_t(uint16_t(lo9[r])  | (uint16_t(hi9[r])  << 8))
-// Exact for all int8 activations [-128, 127]:
-//   sum27 in [-384, 381], sum9 in [-256, 254], total in [-640, 635].
+// Exact two's-complement split for all int8 activations [-128, 127]:
+//   sum27(q) = uint8(lo27[q]) + 256 * int8(hi27[q])  in [-384, 381]
+//   sum9(r)  = uint8(lo9[r])  + 256 * int8(hi9[r])   in [-256, 254]
 struct alignas(32) LutGroupSplit {
   uint8_t lo27[32];
   uint8_t hi27[32];
@@ -33,10 +30,17 @@ struct alignas(16) Lut243Group {
 };
 
 // Reusable zero-allocation scratchpad holding both split NEON LUTs and
-// full 243-entry T-MAC LUTs.
+// full 243-entry T-MAC LUTs, with range builders for parallel construction.
 class LutArena {
  public:
   void ensure_capacity(std::size_t k_groups);
+
+  StatusCode build_split_range(const int8_t* x, std::size_t cols,
+                               std::size_t g_begin,
+                               std::size_t g_end) noexcept;
+  StatusCode build_lut243_range(const int8_t* x, std::size_t cols,
+                                std::size_t g_begin,
+                                std::size_t g_end) noexcept;
 
   StatusCode build_split_only(const int8_t* x, std::size_t cols) noexcept;
   StatusCode build_lut243_only(const int8_t* x, std::size_t cols) noexcept;

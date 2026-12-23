@@ -14,8 +14,9 @@
 
 namespace bitflow {
 
-// Zero-allocation persistent thread pool synchronized via cache-line padded
-// C++20 atomic epoch barriers (spin-before-wait) for maximum GEMV/GEMM scaling.
+// Zero-allocation persistent thread pool with cache-line padded C++20 atomic
+// epoch barriers and lock-free dynamic work-stealing for heterogeneous
+// P-core / E-core Apple Silicon balancing (100% 0-bit deterministic).
 class ThreadPool {
  public:
   explicit ThreadPool(std::size_t num_threads = 0);
@@ -26,23 +27,30 @@ class ThreadPool {
 
   std::size_t num_threads() const noexcept { return worker_count_; }
 
-  // Dispatches [0, total_items) across deterministic static partitions with
-  // zero heap allocations per call.
+  // Dispatches [0, total_items) across deterministic static partitions.
   void parallel_for_rows(
       std::size_t total_items,
       const std::function<void(std::size_t begin, std::size_t end)>& fn);
+
+  // Lock-free dynamic chunk claiming across heterogeneous P/E cores using
+  // cache-line isolated atomic fetch_add(chunk_size, memory_order_relaxed).
+  void parallel_for_dynamic(
+      std::size_t total_items, std::size_t chunk_size,
+      const std::function<void(std::size_t begin, std::size_t end)>& fn);
+
+  // Parallelizes LutArena construction over the same lock-free epoch barrier.
+  StatusCode build_lut_parallel(LutArena& arena, const int8_t* x,
+                                std::size_t cols);
 
   // Submits an arbitrary task and waits cleanly (TSan verified).
   void submit(std::function<void()> task);
   void wait_all();
 
-  // Legacy row-major ternary GEMV.
   StatusCode gemv_parallel(const uint8_t* w_packed, std::size_t w_len,
                            std::size_t rows, std::size_t cols, const int8_t* x,
                            std::size_t x_len, int64_t* y,
                            std::size_t y_len);
 
-  // High-throughput TILE16 NEON LUT parallel GEMV across disjoint 16-row tiles.
   StatusCode gemv_tile16_parallel(const uint8_t* tile16, std::size_t tile_len,
                                   std::size_t rows, std::size_t cols,
                                   const LutArena& arena, int64_t* y,
@@ -75,7 +83,6 @@ class ThreadPool {
   PartitionFn current_fn_ = nullptr;
   void* current_ctx_ = nullptr;
 
-  // Auxiliary mutex solely for ad-hoc submit()/wait_all() API compatibility.
   std::mutex submit_mu_;
   std::vector<std::function<void()>> submitted_;
   std::mutex dispatch_mu_;

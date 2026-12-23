@@ -1,5 +1,6 @@
 #include "bitflow/tmac_lut.hpp"
 
+#include <algorithm>
 #include <cstring>
 
 namespace bitflow {
@@ -8,13 +9,13 @@ namespace {
 
 inline void fill_split_group(int32_t x0, int32_t x1, int32_t x2, int32_t x3,
                              int32_t x4, LutGroupSplit& out) noexcept {
-  // 2-trit table (r in 0..8): r = (t0 + 1) + 3*(t1 + 1)
   const int32_t s0[3] = {-x0, 0, x0};
   const int32_t s1[3] = {-x1, 0, x1};
   int idx = 0;
   for (int t1 = 0; t1 < 3; ++t1) {
     for (int t0 = 0; t0 < 3; ++t0) {
-      const uint16_t val = static_cast<uint16_t>(static_cast<int16_t>(s0[t0] + s1[t1]));
+      const uint16_t val =
+          static_cast<uint16_t>(static_cast<int16_t>(s0[t0] + s1[t1]));
       out.lo9[idx] = static_cast<uint8_t>(val & 0xFFu);
       out.hi9[idx] = static_cast<uint8_t>((val >> 8) & 0xFFu);
       ++idx;
@@ -25,7 +26,6 @@ inline void fill_split_group(int32_t x0, int32_t x1, int32_t x2, int32_t x3,
     out.hi9[idx] = 0;
   }
 
-  // 3-trit table (q in 0..26): q = (t2 + 1) + 3*(t3 + 1) + 9*(t4 + 1)
   const int32_t s2[3] = {-x2, 0, x2};
   const int32_t s3[3] = {-x3, 0, x3};
   const int32_t s4[3] = {-x4, 0, x4};
@@ -80,31 +80,59 @@ void LutArena::ensure_capacity(std::size_t k_groups) {
   k_groups_ = k_groups;
 }
 
+StatusCode LutArena::build_split_range(const int8_t* x, std::size_t cols,
+                                       std::size_t g_begin,
+                                       std::size_t g_end) noexcept {
+  if (g_begin >= g_end) return StatusCode::kOk;
+  if (!x) return StatusCode::kInvalidArg;
+  const std::size_t kg = packed_row_bytes(cols);
+  if (split_.size() < kg || g_end > kg) return StatusCode::kOutOfRange;
+  const std::size_t full = cols / kTritsPerByte;
+  const std::size_t full_end = std::min(g_end, full);
+  for (std::size_t g = g_begin; g < full_end; ++g) {
+    const int8_t* xp = x + g * kTritsPerByte;
+    fill_split_group(xp[0], xp[1], xp[2], xp[3], xp[4], split_[g]);
+  }
+  if (g_end > full && full >= g_begin) {
+    int32_t tail[5] = {0, 0, 0, 0, 0};
+    const std::size_t base = full * kTritsPerByte;
+    for (std::size_t i = 0; base + i < cols; ++i) tail[i] = x[base + i];
+    fill_split_group(tail[0], tail[1], tail[2], tail[3], tail[4], split_[full]);
+  }
+  return StatusCode::kOk;
+}
+
+StatusCode LutArena::build_lut243_range(const int8_t* x, std::size_t cols,
+                                        std::size_t g_begin,
+                                        std::size_t g_end) noexcept {
+  if (g_begin >= g_end) return StatusCode::kOk;
+  if (!x) return StatusCode::kInvalidArg;
+  const std::size_t kg = packed_row_bytes(cols);
+  if (lut243_.size() < kg || g_end > kg) return StatusCode::kOutOfRange;
+  const std::size_t full = cols / kTritsPerByte;
+  const std::size_t full_end = std::min(g_end, full);
+  for (std::size_t g = g_begin; g < full_end; ++g) {
+    const int8_t* xp = x + g * kTritsPerByte;
+    fill_lut243_group(xp[0], xp[1], xp[2], xp[3], xp[4], lut243_[g]);
+  }
+  if (g_end > full && full >= g_begin) {
+    int32_t tail[5] = {0, 0, 0, 0, 0};
+    const std::size_t base = full * kTritsPerByte;
+    for (std::size_t i = 0; base + i < cols; ++i) tail[i] = x[base + i];
+    fill_lut243_group(tail[0], tail[1], tail[2], tail[3], tail[4], lut243_[full]);
+  }
+  return StatusCode::kOk;
+}
+
 StatusCode LutArena::build_split_only(const int8_t* x,
                                       std::size_t cols) noexcept {
   if (cols == 0) {
     k_groups_ = 0;
     return StatusCode::kOk;
   }
-  if (!x) return StatusCode::kInvalidArg;
   const std::size_t kg = packed_row_bytes(cols);
-  if (split_.size() < kg) return StatusCode::kOutOfRange;
   k_groups_ = kg;
-
-  const std::size_t full = cols / kTritsPerByte;
-  for (std::size_t g = 0; g < full; ++g) {
-    const int8_t* xp = x + g * kTritsPerByte;
-    fill_split_group(xp[0], xp[1], xp[2], xp[3], xp[4], split_[g]);
-  }
-  if (full < kg) {
-    int32_t tail[5] = {0, 0, 0, 0, 0};
-    const std::size_t base = full * kTritsPerByte;
-    for (std::size_t i = 0; base + i < cols; ++i) {
-      tail[i] = x[base + i];
-    }
-    fill_split_group(tail[0], tail[1], tail[2], tail[3], tail[4], split_[full]);
-  }
-  return StatusCode::kOk;
+  return build_split_range(x, cols, 0, kg);
 }
 
 StatusCode LutArena::build_lut243_only(const int8_t* x,
@@ -113,25 +141,9 @@ StatusCode LutArena::build_lut243_only(const int8_t* x,
     k_groups_ = 0;
     return StatusCode::kOk;
   }
-  if (!x) return StatusCode::kInvalidArg;
   const std::size_t kg = packed_row_bytes(cols);
-  if (lut243_.size() < kg) return StatusCode::kOutOfRange;
   k_groups_ = kg;
-
-  const std::size_t full = cols / kTritsPerByte;
-  for (std::size_t g = 0; g < full; ++g) {
-    const int8_t* xp = x + g * kTritsPerByte;
-    fill_lut243_group(xp[0], xp[1], xp[2], xp[3], xp[4], lut243_[g]);
-  }
-  if (full < kg) {
-    int32_t tail[5] = {0, 0, 0, 0, 0};
-    const std::size_t base = full * kTritsPerByte;
-    for (std::size_t i = 0; base + i < cols; ++i) {
-      tail[i] = x[base + i];
-    }
-    fill_lut243_group(tail[0], tail[1], tail[2], tail[3], tail[4], lut243_[full]);
-  }
-  return StatusCode::kOk;
+  return build_lut243_range(x, cols, 0, kg);
 }
 
 StatusCode LutArena::build_both(const int8_t* x, std::size_t cols) noexcept {
