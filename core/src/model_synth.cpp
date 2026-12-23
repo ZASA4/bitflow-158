@@ -13,7 +13,8 @@ void push_q16_tensor(std::vector<Bf158WriteTensor>& list,
                      const std::vector<int32_t>& src) {
   std::vector<uint8_t> raw(src.size() * sizeof(int32_t));
   std::memcpy(raw.data(), src.data(), raw.size());
-  list.push_back({name, TensorDtype::kQ16, rows, cols, std::move(raw)});
+  list.push_back({name, TensorDtype::kQ16, rows, cols, std::move(raw),
+                  TensorLayout::kRowMajor});
 }
 
 std::vector<uint8_t> make_synth_trit5(std::mt19937_64& rng, std::size_t rows,
@@ -25,6 +26,14 @@ std::vector<uint8_t> make_synth_trit5(std::mt19937_64& rng, std::size_t rows,
   std::vector<uint8_t> packed(rows * packed_row_bytes(cols));
   pack_matrix_trit5(raw.data(), rows, cols, packed.data(), packed.size());
   return packed;
+}
+
+std::vector<uint8_t> to_t16(const std::vector<uint8_t>& row, std::size_t rows,
+                            std::size_t cols) {
+  std::vector<uint8_t> dst(tile16_byte_size(rows, cols), kTrit5ZeroByte);
+  pack_trit5_to_tile16(row.data(), row.size(), rows, cols, dst.data(),
+                       dst.size());
+  return dst;
 }
 
 bool read_q16_view(const Bf158TensorView* view, std::vector<int32_t>& dst) {
@@ -42,6 +51,21 @@ bool read_trit5_view(const Bf158TensorView* view, std::vector<uint8_t>& dst) {
 }
 
 }  // namespace
+
+void TernaryTransformer::rebuild_tile16_caches() {
+  const std::size_t head_dim = cfg_.dim / cfg_.n_heads;
+  const std::size_t kv_dim = cfg_.n_kv_heads * head_dim;
+  lm_head_t16_ = to_t16(lm_head_, cfg_.vocab_size, cfg_.dim);
+  for (auto& lw : layers_) {
+    lw.wq_t16 = to_t16(lw.wq, cfg_.dim, cfg_.dim);
+    lw.wk_t16 = to_t16(lw.wk, kv_dim, cfg_.dim);
+    lw.wv_t16 = to_t16(lw.wv, kv_dim, cfg_.dim);
+    lw.wo_t16 = to_t16(lw.wo, cfg_.dim, cfg_.dim);
+    lw.w_gate_t16 = to_t16(lw.w_gate, cfg_.hidden_dim, cfg_.dim);
+    lw.w_up_t16 = to_t16(lw.w_up, cfg_.hidden_dim, cfg_.dim);
+    lw.w_down_t16 = to_t16(lw.w_down, cfg_.dim, cfg_.hidden_dim);
+  }
+}
 
 StatusCode TernaryTransformer::create_synthetic(const ModelConfig& cfg,
                                                 uint64_t seed,
@@ -79,6 +103,7 @@ StatusCode TernaryTransformer::create_synthetic(const ModelConfig& cfg,
     lw.w_up = make_synth_trit5(rng, cfg.hidden_dim, cfg.dim);
     lw.w_down = make_synth_trit5(rng, cfg.dim, cfg.hidden_dim);
   }
+  out.rebuild_tile16_caches();
   return StatusCode::kOk;
 }
 
@@ -96,33 +121,33 @@ StatusCode TernaryTransformer::save_bf158(const std::string& path) const {
       static_cast<int32_t>(cfg_.n_kv_heads),
       static_cast<int32_t>(cfg_.max_seq_len),
   };
-  push_q16_tensor(tensors, "meta.cfg", 1, static_cast<uint32_t>(meta.size()),
-                  meta);
+  push_q16_tensor(tensors, "meta.cfg", 1, static_cast<uint32_t>(meta.size()), meta);
   push_q16_tensor(tensors, "tok.emb", cfg_.vocab_size, cfg_.dim, token_emb_);
   push_q16_tensor(tensors, "rms.final", 1, cfg_.dim, rms_final_);
-  tensors.push_back(
-      {"lm.head", TensorDtype::kTrit5, cfg_.vocab_size, cfg_.dim, lm_head_});
+  tensors.push_back({"lm.head", TensorDtype::kTrit5, cfg_.vocab_size, cfg_.dim,
+                     lm_head_, TensorLayout::kRowMajor});
 
   for (uint32_t l = 0; l < cfg_.n_layers; ++l) {
     const std::string p = "l" + std::to_string(l) + ".";
     const auto& lw = layers_[l];
     push_q16_tensor(tensors, p + "rms_a", 1, cfg_.dim, lw.rms_attn);
     push_q16_tensor(tensors, p + "rms_f", 1, cfg_.dim, lw.rms_ffn);
-    tensors.push_back({p + "wq", TensorDtype::kTrit5, cfg_.dim, cfg_.dim, lw.wq});
-    tensors.push_back({p + "wk", TensorDtype::kTrit5, static_cast<uint32_t>(kv_dim), cfg_.dim, lw.wk});
-    tensors.push_back({p + "wv", TensorDtype::kTrit5, static_cast<uint32_t>(kv_dim), cfg_.dim, lw.wv});
-    tensors.push_back({p + "wo", TensorDtype::kTrit5, cfg_.dim, cfg_.dim, lw.wo});
-    tensors.push_back({p + "wg", TensorDtype::kTrit5, cfg_.hidden_dim, cfg_.dim, lw.w_gate});
-    tensors.push_back({p + "wu", TensorDtype::kTrit5, cfg_.hidden_dim, cfg_.dim, lw.w_up});
-    tensors.push_back({p + "wd", TensorDtype::kTrit5, cfg_.dim, cfg_.hidden_dim, lw.w_down});
+    tensors.push_back({p + "wq", TensorDtype::kTrit5, cfg_.dim, cfg_.dim, lw.wq, TensorLayout::kRowMajor});
+    tensors.push_back({p + "wk", TensorDtype::kTrit5, static_cast<uint32_t>(kv_dim), cfg_.dim, lw.wk, TensorLayout::kRowMajor});
+    tensors.push_back({p + "wv", TensorDtype::kTrit5, static_cast<uint32_t>(kv_dim), cfg_.dim, lw.wv, TensorLayout::kRowMajor});
+    tensors.push_back({p + "wo", TensorDtype::kTrit5, cfg_.dim, cfg_.dim, lw.wo, TensorLayout::kRowMajor});
+    tensors.push_back({p + "wg", TensorDtype::kTrit5, cfg_.hidden_dim, cfg_.dim, lw.w_gate, TensorLayout::kRowMajor});
+    tensors.push_back({p + "wu", TensorDtype::kTrit5, cfg_.hidden_dim, cfg_.dim, lw.w_up, TensorLayout::kRowMajor});
+    tensors.push_back({p + "wd", TensorDtype::kTrit5, cfg_.dim, cfg_.hidden_dim, lw.w_down, TensorLayout::kRowMajor});
   }
   return bf158_write_file(path, 0x1u, tensors);
 }
 
 StatusCode TernaryTransformer::load_bf158(const std::string& path,
-                                          TernaryTransformer& out) {
+                                          TernaryTransformer& out,
+                                          bool verify_payload_eager) {
   Bf158MmapFile mm;
-  const StatusCode st = mm.open(path);
+  const StatusCode st = mm.open(path, verify_payload_eager);
   if (st != StatusCode::kOk) return st;
 
   std::vector<int32_t> meta;
@@ -164,6 +189,7 @@ StatusCode TernaryTransformer::load_bf158(const std::string& path,
       return StatusCode::kCorruptFormat;
     }
   }
+  out.rebuild_tile16_caches();
   return StatusCode::kOk;
 }
 

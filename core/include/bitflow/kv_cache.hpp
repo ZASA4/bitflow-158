@@ -45,6 +45,8 @@ class PagedKvCache {
 
   StatusCode append_kv(uint64_t seq_id, std::size_t layer,
                        const int32_t* k_q16, const int32_t* v_q16);
+  StatusCode append_kv_at(uint64_t seq_id, std::size_t layer, std::size_t pos,
+                          const int32_t* k_q16, const int32_t* v_q16);
   StatusCode read_kv(uint64_t seq_id, std::size_t layer, std::size_t pos,
                      int32_t* k_q16, int32_t* v_q16) const;
 

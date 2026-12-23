@@ -48,6 +48,30 @@ BF_TEST(transformer_all_backends_bit_exact_and_mmap_roundtrip) {
                 0);
   }
 
+  // Batched forward pass must match sequential forward_token bit-for-bit.
+  bitflow::PagedKvCache kv_seq(cfg.n_layers, cfg.n_kv_heads, cfg.dim / cfg.n_heads);
+  bitflow::PagedKvCache kv_bat(cfg.n_layers, cfg.n_kv_heads, cfg.dim / cfg.n_heads);
+  kv_seq.create_sequence(1);
+  kv_bat.create_sequence(2);
+  std::vector<int32_t> seq_all(prompt.size() * cfg.vocab_size, 0);
+  for (std::size_t i = 0; i < prompt.size(); ++i) {
+    std::vector<int32_t> l;
+    BF_CHECK_EQ(static_cast<uint32_t>(model.forward_token(
+                    prompt[i], static_cast<uint32_t>(i), 1, kv_seq,
+                    bitflow::BackendKind::kScalar, cfg.n_layers, l)),
+                static_cast<uint32_t>(bitflow::StatusCode::kOk));
+    std::memcpy(seq_all.data() + i * cfg.vocab_size, l.data(),
+                cfg.vocab_size * sizeof(int32_t));
+  }
+  std::vector<int32_t> bat_all;
+  BF_CHECK_EQ(static_cast<uint32_t>(model.forward_batch(
+                  prompt.data(), prompt.size(), 0, 2, kv_bat,
+                  bitflow::BackendKind::kMultiThread, cfg.n_layers, bat_all)),
+              static_cast<uint32_t>(bitflow::StatusCode::kOk));
+  BF_CHECK_EQ(std::memcmp(seq_all.data(), bat_all.data(),
+                          seq_all.size() * sizeof(int32_t)),
+              0);
+
   // Save to .bf158, mmap reload, verify identical output.
   const std::string path = "/tmp/bf158_transformer_test.bf158";
   BF_CHECK_EQ(static_cast<uint32_t>(model.save_bf158(path)),

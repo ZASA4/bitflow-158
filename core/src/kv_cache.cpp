@@ -113,14 +113,10 @@ StatusCode PagedKvCache::truncate_sequence(uint64_t seq_id,
 
 StatusCode PagedKvCache::append_kv(uint64_t seq_id, std::size_t layer,
                                    const int32_t* k_q16, const int32_t* v_q16) {
-  if (!k_q16 || !v_q16) {
-    return StatusCode::kInvalidArg;
-  }
+  if (!k_q16 || !v_q16) return StatusCode::kInvalidArg;
   std::lock_guard<std::mutex> lk(mu_);
   auto it = seqs_.find(seq_id);
-  if (it == seqs_.end() || layer >= n_layers_) {
-    return StatusCode::kOutOfRange;
-  }
+  if (it == seqs_.end() || layer >= n_layers_) return StatusCode::kOutOfRange;
   auto& layer_pages = it->second.layers[layer];
   const std::size_t pos = it->second.len;
   const std::size_t page_idx = pos / kKvPageSize;
@@ -130,7 +126,6 @@ StatusCode PagedKvCache::append_kv(uint64_t seq_id, std::size_t layer,
     layer_pages.push_back(make_page());
     ++allocated_pages_;
   }
-  // Copy-on-write if this physical page is shared with another sequence.
   if (layer_pages[page_idx]->ref_count > 1) {
     auto cloned = clone_page(*layer_pages[page_idx]);
     --layer_pages[page_idx]->ref_count;
@@ -140,18 +135,45 @@ StatusCode PagedKvCache::append_kv(uint64_t seq_id, std::size_t layer,
   }
 
   auto& page = *layer_pages[page_idx];
-  int8_t* k_dst = page.k_data.data() + slot * kv_dim_;
-  int8_t* v_dst = page.v_data.data() + slot * kv_dim_;
-  StatusCode st =
-      quantize_q16_to_i8(k_q16, kv_dim_, k_dst, page.k_scale[slot]);
+  StatusCode st = quantize_q16_to_i8(
+      k_q16, kv_dim_, page.k_data.data() + slot * kv_dim_, page.k_scale[slot]);
   if (st != StatusCode::kOk) return st;
-  st = quantize_q16_to_i8(v_q16, kv_dim_, v_dst, page.v_scale[slot]);
+  st = quantize_q16_to_i8(
+      v_q16, kv_dim_, page.v_data.data() + slot * kv_dim_, page.v_scale[slot]);
   if (st != StatusCode::kOk) return st;
+  if (layer + 1 == n_layers_) ++it->second.len;
+  return StatusCode::kOk;
+}
 
-  // Advance logical sequence length when the final layer appends the token.
-  if (layer + 1 == n_layers_) {
-    ++it->second.len;
+StatusCode PagedKvCache::append_kv_at(uint64_t seq_id, std::size_t layer,
+                                      std::size_t pos, const int32_t* k_q16,
+                                      const int32_t* v_q16) {
+  if (!k_q16 || !v_q16) return StatusCode::kInvalidArg;
+  std::lock_guard<std::mutex> lk(mu_);
+  auto it = seqs_.find(seq_id);
+  if (it == seqs_.end() || layer >= n_layers_) return StatusCode::kOutOfRange;
+  auto& layer_pages = it->second.layers[layer];
+  const std::size_t page_idx = pos / kKvPageSize;
+  const std::size_t slot = pos % kKvPageSize;
+  while (layer_pages.size() <= page_idx) {
+    layer_pages.push_back(make_page());
+    ++allocated_pages_;
   }
+  if (layer_pages[page_idx]->ref_count > 1) {
+    auto cloned = clone_page(*layer_pages[page_idx]);
+    --layer_pages[page_idx]->ref_count;
+    layer_pages[page_idx] = std::move(cloned);
+    ++allocated_pages_;
+    ++cow_copies_;
+  }
+  auto& page = *layer_pages[page_idx];
+  StatusCode st = quantize_q16_to_i8(
+      k_q16, kv_dim_, page.k_data.data() + slot * kv_dim_, page.k_scale[slot]);
+  if (st != StatusCode::kOk) return st;
+  st = quantize_q16_to_i8(
+      v_q16, kv_dim_, page.v_data.data() + slot * kv_dim_, page.v_scale[slot]);
+  if (st != StatusCode::kOk) return st;
+  if (pos + 1 > it->second.len) it->second.len = pos + 1;
   return StatusCode::kOk;
 }
 

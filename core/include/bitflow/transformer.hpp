@@ -5,6 +5,8 @@
 #include "bitflow/kv_cache.hpp"
 #include "bitflow/status.hpp"
 #include "bitflow/thread_pool.hpp"
+#include "bitflow/tile_layout.hpp"
+#include "bitflow/tmac_lut.hpp"
 #include "bitflow/types.hpp"
 
 #include <cstddef>
@@ -28,16 +30,13 @@ struct ModelConfig {
 struct LayerWeights {
   std::vector<int32_t> rms_attn;   // [dim]
   std::vector<int32_t> rms_ffn;    // [dim]
-  std::vector<uint8_t> wq;         // [dim, dim]
-  std::vector<uint8_t> wk;         // [kv_dim, dim]
-  std::vector<uint8_t> wv;         // [kv_dim, dim]
-  std::vector<uint8_t> wo;         // [dim, dim]
-  std::vector<uint8_t> w_gate;     // [hidden_dim, dim]
-  std::vector<uint8_t> w_up;       // [hidden_dim, dim]
-  std::vector<uint8_t> w_down;     // [dim, hidden_dim]
+  std::vector<uint8_t> wq, wk, wv, wo;
+  std::vector<uint8_t> w_gate, w_up, w_down;
+  // Hardware-ready TILE16 interleaved mirrors (zero load-time repack).
+  std::vector<uint8_t> wq_t16, wk_t16, wv_t16, wo_t16;
+  std::vector<uint8_t> w_gate_t16, w_up_t16, w_down_t16;
 };
 
-// Deterministic xoshiro256** PRNG for reproducible seeded sampling.
 class Xoshiro256 {
  public:
   explicit Xoshiro256(uint64_t seed) noexcept;
@@ -47,7 +46,6 @@ class Xoshiro256 {
   uint64_t s_[4];
 };
 
-// Callback receiving per-layer output activation buffer (for Merkle receipts).
 struct ForwardTrace {
   std::vector<std::vector<int32_t>> layer_outputs;
 };
@@ -60,15 +58,20 @@ class TernaryTransformer {
                                      TernaryTransformer& out);
   StatusCode save_bf158(const std::string& path) const;
   static StatusCode load_bf158(const std::string& path,
-                               TernaryTransformer& out);
+                               TernaryTransformer& out,
+                               bool verify_payload_eager = true);
+
+  void rebuild_tile16_caches();
 
   const ModelConfig& config() const noexcept { return cfg_; }
   std::vector<LayerWeights>& mutable_layers() noexcept { return layers_; }
   const std::vector<LayerWeights>& layers() const noexcept { return layers_; }
   const std::vector<uint8_t>& lm_head() const noexcept { return lm_head_; }
+  const std::vector<uint8_t>& lm_head_t16() const noexcept { return lm_head_t16_; }
   const std::vector<int32_t>& token_emb() const noexcept { return token_emb_; }
   const std::vector<int32_t>& rms_final() const noexcept { return rms_final_; }
   std::vector<uint8_t>& mutable_lm_head() noexcept { return lm_head_; }
+  std::vector<uint8_t>& mutable_lm_head_t16() noexcept { return lm_head_t16_; }
 
   bool metal_available() const noexcept {
     return gpu_ && gpu_->is_available();
@@ -81,14 +84,25 @@ class TernaryTransformer {
                       std::size_t cols, const int8_t* x, int64_t* y,
                       BackendKind backend) const;
 
-  // Single-token forward pass through [0, active_layers) layers into logits.
+  StatusCode run_gemv_t16(const uint8_t* w_row, std::size_t w_row_len,
+                          const uint8_t* w_t16, std::size_t w_t16_len,
+                          std::size_t rows, std::size_t cols, const int8_t* x,
+                          int64_t* y, BackendKind backend) const;
+
   StatusCode forward_token(uint32_t token_id, uint32_t pos, uint64_t seq_id,
                            PagedKvCache& kv, BackendKind backend,
                            std::size_t active_layers,
                            std::vector<int32_t>& out_logits,
                            ForwardTrace* trace = nullptr) const;
 
-  // Full deterministic autoregressive generation.
+  // Single-pass Batched GEMM forward across tokens[0..B-1] starting at start_pos.
+  // Reads every TILE16 weight byte ONCE across the entire batch!
+  StatusCode forward_batch(const uint32_t* tokens, std::size_t batch,
+                           uint32_t start_pos, uint64_t seq_id,
+                           PagedKvCache& kv, BackendKind backend,
+                           std::size_t active_layers,
+                           std::vector<int32_t>& out_logits_batch) const;
+
   StatusCode generate(const std::vector<uint32_t>& prompt,
                       std::size_t max_new_tokens, BackendKind backend,
                       uint64_t seed, bool greedy,
@@ -99,17 +113,18 @@ class TernaryTransformer {
   static uint32_t select_token(const std::vector<int32_t>& logits, bool greedy,
                                Xoshiro256& rng) noexcept;
 
-  // Canonical SHA-256 commitment over all model parameters.
-  std::string model_fingerprint_bytes_seed() const;
-
  private:
   ModelConfig cfg_;
-  std::vector<int32_t> token_emb_;  // [vocab_size * dim]
-  std::vector<int32_t> rms_final_;  // [dim]
-  std::vector<uint8_t> lm_head_;    // [vocab_size, dim]
+  std::vector<int32_t> token_emb_;
+  std::vector<int32_t> rms_final_;
+  std::vector<uint8_t> lm_head_;
+  std::vector<uint8_t> lm_head_t16_;
   std::vector<LayerWeights> layers_;
   mutable std::unique_ptr<ThreadPool> pool_;
   mutable std::unique_ptr<GpuBackend> gpu_;
+  mutable LutArena arena_in_;
+  mutable LutArena arena_hid_;
+  mutable std::vector<LutArena> batch_arenas_;
 };
 
 }  // namespace bitflow
