@@ -4,13 +4,14 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace bitflow {
 
 struct TttConfig {
   int16_t hysteresis_threshold = 8;
-  int16_t max_drift = 1;           // Strict L-infinity bound |w_t - w_0| <= 1
+  int16_t max_drift = 1;
   int16_t latent_clamp = 64;
   int32_t step_size = 4;
 };
@@ -22,9 +23,9 @@ struct TttStepMetrics {
   std::size_t weights_flipped = 0;
 };
 
-// Multiplier-free online Test-Time Training adapter over a ternary matrix
-// with int16 latent shadow accumulators, hysteresis deadzone, L-infinity
-// Lyapunov drift clamping, and O(1) atomic snapshot/rollback.
+// Multiplier-free online Test-Time Training adapter over ternary weights
+// using int16 latent shadow accumulators, hysteresis deadzone, L-infinity
+// Lyapunov drift clamping, and sparse undo-log rollback (memcmp == 0).
 class TernaryTttAdapter {
  public:
   TernaryTttAdapter() = default;
@@ -32,38 +33,39 @@ class TernaryTttAdapter {
   StatusCode init(const uint8_t* w_packed, std::size_t rows, std::size_t cols,
                   const TttConfig& cfg = {});
 
-  // Performs one bounded multiplier-free adaptation step toward target y.
   StatusCode step(const int8_t* x, std::size_t x_len, const int64_t* target_y,
                   std::size_t y_len, TttStepMetrics& out_metrics);
 
-  // Atomically swaps back the exact initial trit5 snapshot in O(1) via
-  // buffer index flip and clears latent deltas.
+  // Restores ONLY modified packed trit5 bytes via sparse undo log.
   StatusCode rollback() noexcept;
 
-  // Commits current active weights into a fresh packed copy.
-  const std::vector<uint8_t>& active_packed() const noexcept {
-    return packed_buf_[active_slot_];
-  }
-  const std::vector<uint8_t>& snapshot_packed() const noexcept {
-    return packed_buf_[snapshot_slot_];
-  }
+  const std::vector<uint8_t>& active_packed() const noexcept { return active_packed_; }
+  const std::vector<uint8_t>& snapshot_packed() const noexcept { return snapshot_packed_; }
+  std::size_t undo_log_size() const noexcept { return undo_log_.size(); }
   int32_t current_max_drift() const noexcept;
   std::size_t rows() const noexcept { return rows_; }
   std::size_t cols() const noexcept { return cols_; }
 
  private:
-  StatusCode repack_active();
+  void patch_packed_byte(std::size_t byte_idx, uint8_t new_val);
+  void repack_row(std::size_t row);
 
   TttConfig cfg_;
   std::size_t rows_ = 0;
   std::size_t cols_ = 0;
+  std::size_t rbytes_ = 0;
   std::vector<int8_t> w0_;
   std::vector<int8_t> w_active_;
   std::vector<int16_t> latent_;
-  // Dual-buffer packed representation enabling O(1) rollback slot swap.
-  std::vector<uint8_t> packed_buf_[2];
-  std::size_t snapshot_slot_ = 0;
-  std::size_t active_slot_ = 1;
+  std::vector<uint8_t> snapshot_packed_;
+  std::vector<uint8_t> active_packed_;
+  std::vector<uint8_t> dirty_bytes_;
+  std::vector<std::pair<std::size_t, uint8_t>> undo_log_;
+  std::vector<std::size_t> dirty_weights_;
+  std::vector<uint8_t> dirty_w_flags_;
+  std::vector<std::size_t> touched_latent_;
+  std::vector<uint8_t> touched_l_flags_;
+  std::vector<int64_t> pred_scratch_;
   bool initialized_ = false;
 };
 

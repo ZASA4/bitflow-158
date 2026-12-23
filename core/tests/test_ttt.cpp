@@ -7,7 +7,7 @@
 #include <random>
 #include <vector>
 
-BF_TEST(ttt_adaptation_bounded_drift_and_exact_rollback) {
+BF_TEST(ttt_adaptation_bounded_drift_5k_and_exact_sparse_rollback) {
   const std::size_t rows = 16;
   const std::size_t cols = 32;
   std::mt19937 rng(0x7777158u);
@@ -30,17 +30,13 @@ BF_TEST(ttt_adaptation_bounded_drift_and_exact_rollback) {
   bitflow::gemv_scalar(wt_p.data(), wt_p.size(), rows, cols, x.data(), x.size(),
                        target_y.data(), target_y.size());
 
-  bitflow::TttConfig cfg;
-  cfg.hysteresis_threshold = 4;
-  cfg.max_drift = 1;
-  cfg.step_size = 4;
+  bitflow::TttConfig cfg{4, 1, 64, 4};
   bitflow::TernaryTttAdapter adapter;
   BF_CHECK_EQ(static_cast<uint32_t>(adapter.init(w0_p.data(), rows, cols, cfg)),
               static_cast<uint32_t>(bitflow::StatusCode::kOk));
 
-  int64_t first_loss = -1;
-  int64_t last_loss = -1;
-  for (int s = 0; s < 1000; ++s) {
+  int64_t first_loss = -1, last_loss = -1;
+  for (int s = 0; s < 5000; ++s) {
     bitflow::TttStepMetrics m;
     BF_CHECK_EQ(static_cast<uint32_t>(adapter.step(
                     x.data(), x.size(), target_y.data(), target_y.size(), m)),
@@ -50,11 +46,12 @@ BF_TEST(ttt_adaptation_bounded_drift_and_exact_rollback) {
     BF_CHECK(m.max_abs_drift <= cfg.max_drift);
   }
   BF_CHECK(last_loss < first_loss);
+  BF_CHECK(adapter.undo_log_size() > 0u);
   BF_CHECK(adapter.current_max_drift() <= cfg.max_drift);
 
-  // Exact bit-level rollback proof.
   BF_CHECK_EQ(static_cast<uint32_t>(adapter.rollback()),
               static_cast<uint32_t>(bitflow::StatusCode::kOk));
+  BF_CHECK_EQ(adapter.undo_log_size(), 0u);
   BF_CHECK_EQ(adapter.current_max_drift(), 0);
   BF_CHECK_EQ(std::memcmp(adapter.active_packed().data(), w0_p.data(), w0_p.size()), 0);
 }
