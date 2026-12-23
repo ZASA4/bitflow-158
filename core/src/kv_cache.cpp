@@ -126,9 +126,9 @@ StatusCode PagedKvCache::append_kv(uint64_t seq_id, std::size_t layer,
     layer_pages.push_back(make_page());
     ++allocated_pages_;
   }
-  if (layer_pages[page_idx]->ref_count > 1) {
+  if (layer_pages[page_idx]->ref_count > 1 || layer_pages[page_idx].use_count() > 1) {
     auto cloned = clone_page(*layer_pages[page_idx]);
-    --layer_pages[page_idx]->ref_count;
+    if (layer_pages[page_idx]->ref_count > 1) --layer_pages[page_idx]->ref_count;
     layer_pages[page_idx] = std::move(cloned);
     ++allocated_pages_;
     ++cow_copies_;
@@ -159,9 +159,9 @@ StatusCode PagedKvCache::append_kv_at(uint64_t seq_id, std::size_t layer,
     layer_pages.push_back(make_page());
     ++allocated_pages_;
   }
-  if (layer_pages[page_idx]->ref_count > 1) {
+  if (layer_pages[page_idx]->ref_count > 1 || layer_pages[page_idx].use_count() > 1) {
     auto cloned = clone_page(*layer_pages[page_idx]);
-    --layer_pages[page_idx]->ref_count;
+    if (layer_pages[page_idx]->ref_count > 1) --layer_pages[page_idx]->ref_count;
     layer_pages[page_idx] = std::move(cloned);
     ++allocated_pages_;
     ++cow_copies_;
@@ -203,6 +203,39 @@ StatusCode PagedKvCache::read_kv(uint64_t seq_id, std::size_t layer,
     k_q16[i] = static_cast<int32_t>((static_cast<int64_t>(k_src[i]) * ks) / 127);
     v_q16[i] = static_cast<int32_t>((static_cast<int64_t>(v_src[i]) * vs) / 127);
   }
+  return StatusCode::kOk;
+}
+
+StatusCode PagedKvCache::extract_page_group(
+    uint64_t seq_id, std::size_t page_idx,
+    std::vector<std::shared_ptr<KvPageQ8>>& out_layers) const {
+  std::lock_guard<std::mutex> lk(mu_);
+  auto it = seqs_.find(seq_id);
+  if (it == seqs_.end()) return StatusCode::kOutOfRange;
+  out_layers.assign(n_layers_, nullptr);
+  for (std::size_t l = 0; l < n_layers_; ++l) {
+    const auto& lp = it->second.layers[l];
+    if (page_idx >= lp.size() || !lp[page_idx]) return StatusCode::kOutOfRange;
+    out_layers[l] = lp[page_idx];
+  }
+  return StatusCode::kOk;
+}
+
+StatusCode PagedKvCache::attach_shared_prefix_pages(
+    uint64_t seq_id,
+    const std::vector<std::vector<std::shared_ptr<KvPageQ8>>>& page_groups) {
+  std::lock_guard<std::mutex> lk(mu_);
+  auto it = seqs_.find(seq_id);
+  if (it == seqs_.end()) return StatusCode::kOutOfRange;
+  if (it->second.len != 0) return StatusCode::kInvalidArg;
+  for (const auto& grp : page_groups) {
+    if (grp.size() != n_layers_) return StatusCode::kInvalidArg;
+    for (std::size_t l = 0; l < n_layers_; ++l) {
+      if (!grp[l]) return StatusCode::kInvalidArg;
+      it->second.layers[l].push_back(grp[l]);
+    }
+  }
+  it->second.len = page_groups.size() * kKvPageSize;
   return StatusCode::kOk;
 }
 

@@ -50,6 +50,14 @@ class PagedKvCache {
   StatusCode read_kv(uint64_t seq_id, std::size_t layer, std::size_t pos,
                      int32_t* k_q16, int32_t* v_q16) const;
 
+  // Zero-copy shared prefix integration with RadixKvCache.
+  StatusCode extract_page_group(
+      uint64_t seq_id, std::size_t page_idx,
+      std::vector<std::shared_ptr<KvPageQ8>>& out_layers) const;
+  StatusCode attach_shared_prefix_pages(
+      uint64_t seq_id,
+      const std::vector<std::vector<std::shared_ptr<KvPageQ8>>>& page_groups);
+
   std::size_t seq_length(uint64_t seq_id) const;
   std::size_t kv_dim() const noexcept { return kv_dim_; }
   KvCacheStats stats() const;
