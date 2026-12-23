@@ -69,10 +69,15 @@ StatusCode speculative_generate(const TernaryTransformer& model,
     verify_inputs.clear();
     uint32_t cur_tok = out_tokens.back();
     const std::size_t draft_base_len = draft_kv.seq_length(2);
+    const BackendKind draft_backend =
+        ((backend == BackendKind::kMultiThread || backend == BackendKind::kAuto) &&
+         cfg.dim <= 1024u)
+            ? BackendKind::kNeonI2sSdot
+            : backend;
     for (std::size_t i = 0; i < k; ++i) {
       verify_inputs.push_back(cur_tok);
       st = model.forward_token(cur_tok, static_cast<uint32_t>(base_pos + i),
-                               2, draft_kv, backend, use_draft, draft_logits);
+                               2, draft_kv, draft_backend, use_draft, draft_logits);
       if (st != StatusCode::kOk) return st;
       cur_tok = TernaryTransformer::select_token(draft_logits, true, rng);
       proposed.push_back(cur_tok);

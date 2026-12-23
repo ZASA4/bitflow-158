@@ -2,7 +2,9 @@
 
 #include "bitflow/bf158_format.hpp"
 #include "bitflow/gpu_backend.hpp"
+#include "bitflow/i2s_sdot.hpp"
 #include "bitflow/kv_cache.hpp"
+#include "bitflow/radix_kv.hpp"
 #include "bitflow/status.hpp"
 #include "bitflow/thread_pool.hpp"
 #include "bitflow/tile_layout.hpp"
@@ -13,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -34,6 +37,10 @@ struct LayerWeights {
   std::vector<uint8_t> w_gate, w_up, w_down;
   std::vector<uint8_t> wq_t16, wk_t16, wv_t16, wo_t16;
   std::vector<uint8_t> w_gate_t16, w_up_t16, w_down_t16;
+  I2sMatrix wq_i2s, wk_i2s, wv_i2s, wo_i2s;
+  I2sMatrix w_gate_i2s, w_up_i2s, w_down_i2s;
+  uint64_t wq_gh = 0, wk_gh = 0, wv_gh = 0, wo_gh = 0;
+  uint64_t w_gate_gh = 0, w_up_gh = 0, w_down_gh = 0;
 };
 
 class Xoshiro256 {
@@ -78,6 +85,11 @@ struct ForwardScratch {
 class TernaryTransformer {
  public:
   TernaryTransformer();
+  ~TernaryTransformer();
+  TernaryTransformer(const TernaryTransformer&) = delete;
+  TernaryTransformer& operator=(const TernaryTransformer&) = delete;
+  TernaryTransformer(TernaryTransformer&&) = delete;
+  TernaryTransformer& operator=(TernaryTransformer&&) = delete;
 
   static StatusCode create_synthetic(const ModelConfig& cfg, uint64_t seed,
                                      TernaryTransformer& out);
@@ -87,6 +99,9 @@ class TernaryTransformer {
                                bool verify_payload_eager = true);
 
   void rebuild_tile16_caches();
+  void ensure_i2s_caches() const;
+  void ensure_metal_registered() const;
+  void release_metal_handles() const;
 
   const ModelConfig& config() const noexcept { return cfg_; }
   std::vector<LayerWeights>& mutable_layers() noexcept { return layers_; }
@@ -136,7 +151,8 @@ class TernaryTransformer {
                       uint64_t seed, bool greedy,
                       std::vector<uint32_t>& out_tokens,
                       std::vector<int32_t>* last_logits = nullptr,
-                      ForwardTrace* last_trace = nullptr) const;
+                      ForwardTrace* last_trace = nullptr,
+                      RadixKvCache* radix = nullptr) const;
 
   static uint32_t select_token(const std::vector<int32_t>& logits, bool greedy,
                                Xoshiro256& rng) noexcept;
@@ -147,7 +163,12 @@ class TernaryTransformer {
   std::vector<int32_t> rms_final_;
   std::vector<uint8_t> lm_head_;
   std::vector<uint8_t> lm_head_t16_;
-  std::vector<LayerWeights> layers_;
+  mutable I2sMatrix lm_head_i2s_;
+  mutable uint64_t lm_head_gh_ = 0;
+  mutable std::vector<LayerWeights> layers_;
+  mutable std::mutex cache_mu_;
+  mutable bool i2s_ready_ = false;
+  mutable bool metal_ready_ = false;
   mutable std::unique_ptr<ThreadPool> pool_;
   mutable std::unique_ptr<GpuBackend> gpu_;
   mutable LutArena arena_in_;

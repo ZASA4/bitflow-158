@@ -53,6 +53,8 @@ bool read_trit5_view(const Bf158TensorView* view, std::vector<uint8_t>& dst) {
 }  // namespace
 
 void TernaryTransformer::rebuild_tile16_caches() {
+  release_metal_handles();
+  { std::lock_guard<std::mutex> lk(cache_mu_); i2s_ready_ = false; }
   const std::size_t head_dim = cfg_.dim / cfg_.n_heads;
   const std::size_t kv_dim = cfg_.n_kv_heads * head_dim;
   lm_head_t16_ = to_t16(lm_head_, cfg_.vocab_size, cfg_.dim);

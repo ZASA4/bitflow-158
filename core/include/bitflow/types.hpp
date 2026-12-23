@@ -19,6 +19,9 @@ enum class BackendKind : uint32_t {
   kNeon = 1,
   kMultiThread = 2,
   kMetal = 3,
+  kNeonI2sSdot = 4,
+  kMetalGraph = 5,
+  kAuto = 6,
 };
 
 constexpr const char* backend_to_string(BackendKind b) noexcept {
@@ -27,6 +30,9 @@ constexpr const char* backend_to_string(BackendKind b) noexcept {
     case BackendKind::kNeon: return "neon";
     case BackendKind::kMultiThread: return "mt";
     case BackendKind::kMetal: return "metal";
+    case BackendKind::kNeonI2sSdot: return "i2s_sdot";
+    case BackendKind::kMetalGraph: return "metal_graph";
+    case BackendKind::kAuto: return "auto";
   }
   return "unknown";
 }

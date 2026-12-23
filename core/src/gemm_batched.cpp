@@ -1,6 +1,7 @@
 #include "bitflow/gemm_batched.hpp"
 #include "bitflow/tile_layout.hpp"
 #include "bitflow/trit5.hpp"
+#include "gemm_batched_portable.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -263,14 +264,9 @@ StatusCode gemm_tile16_batched(const uint8_t* tile16, std::size_t tile_len,
   });
   return static_cast<StatusCode>(ferr.load(std::memory_order_acquire));
 #else
-  if (arenas.size() < batch) arenas.resize(batch);
-  for (std::size_t b = 0; b < batch; ++b) {
-    arenas[b].ensure_capacity(kg);
-    const StatusCode st = arenas[b].build_lut243_only(x_batch + b * cols, cols);
-    if (st != StatusCode::kOk) return st;
-  }
-  return gemm_tile16_batched_luts(tile16, tile_len, rows, cols, arenas.data(),
-                                  batch, c_out, c_len, pool);
+  (void)arenas;
+  return gemm_detail::gemm_tile16_portable_split(
+      tile16, rows, cols, kg, nt, x_batch, batch, c_out, pool);
 #endif
 }
 
