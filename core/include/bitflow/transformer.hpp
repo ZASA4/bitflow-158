@@ -9,6 +9,7 @@
 #include "bitflow/tmac_lut.hpp"
 #include "bitflow/types.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
