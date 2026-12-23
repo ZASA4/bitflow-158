@@ -30,11 +30,12 @@ StatusCode speculative_generate(const TernaryTransformer& model,
   SpeculativeStats local_stats;
   local_stats.baseline_forwards = prompt.size() + max_new_tokens - 1;
   out_tokens.clear();
+  out_tokens.reserve(max_new_tokens);
   Xoshiro256 rng(0);
   std::vector<int32_t> batch_logits;
   std::vector<int32_t> draft_logits;
 
-  // Batched prefill reads every target weight matrix ONCE for the whole prompt!
+  // Batched prefill reads every target weight matrix ONCE for the whole prompt.
   StatusCode st = model.forward_batch(
       prompt.data(), prompt.size(), 0, 1, target_kv, backend, cfg.n_layers,
       batch_logits);
@@ -52,33 +53,33 @@ StatusCode speculative_generate(const TernaryTransformer& model,
     out_tokens.push_back(TernaryTransformer::select_token(first_logits, true, rng));
   }
 
-  std::vector<uint32_t> proposed;
-  std::vector<uint32_t> verify_inputs;
+  std::size_t cur_gamma = std::max<std::size_t>(2u, std::min<std::size_t>(gamma, 8u));
+  std::vector<uint32_t> proposed, verify_inputs;
+  proposed.reserve(8u);
+  verify_inputs.reserve(8u);
   std::vector<int32_t> single_logits(cfg.vocab_size);
 
   while (out_tokens.size() < max_new_tokens) {
     const std::size_t remaining = max_new_tokens - out_tokens.size();
-    const std::size_t k = std::min(gamma, remaining);
+    const std::size_t k = std::min(cur_gamma, remaining);
     const std::size_t base_pos = prompt.size() + out_tokens.size() - 1;
 
-    // 1) Draft k tokens using lightweight early-exit layers.
+    // 1) Zero-allocation fast early-exit draft tokens.
     proposed.clear();
     verify_inputs.clear();
     uint32_t cur_tok = out_tokens.back();
     const std::size_t draft_base_len = draft_kv.seq_length(2);
     for (std::size_t i = 0; i < k; ++i) {
       verify_inputs.push_back(cur_tok);
-      std::vector<uint32_t> one = {cur_tok};
-      st = model.forward_batch(one.data(), 1,
-                               static_cast<uint32_t>(base_pos + i), 2,
-                               draft_kv, backend, use_draft, draft_logits);
+      st = model.forward_token(cur_tok, static_cast<uint32_t>(base_pos + i),
+                               2, draft_kv, backend, use_draft, draft_logits);
       if (st != StatusCode::kOk) return st;
       cur_tok = TernaryTransformer::select_token(draft_logits, true, rng);
       proposed.push_back(cur_tok);
     }
     local_stats.draft_tokens_proposed += proposed.size();
 
-    // 2) Verify ALL k draft tokens in ONE single Batched GEMM target pass!
+    // 2) Verify ALL k draft tokens in ONE single-pass SDOT Batched GEMM call.
     st = model.forward_batch(verify_inputs.data(), verify_inputs.size(),
                              static_cast<uint32_t>(base_pos), 1, target_kv,
                              backend, cfg.n_layers, batch_logits);
@@ -107,10 +108,16 @@ StatusCode speculative_generate(const TernaryTransformer& model,
     local_stats.draft_tokens_accepted += accepted;
 
     if (mismatch) {
-      // Re-sync draft cache with the verified target prefix after mismatch.
       out_tokens.push_back(corrected_tok);
       target_kv.truncate_sequence(1, base_pos + accepted + 1);
       draft_kv.truncate_sequence(2, draft_base_len + accepted);
+    }
+
+    // Adaptive draft horizon in [2..8] based on running acceptance ratio.
+    if (accepted == proposed.size()) {
+      cur_gamma = std::min<std::size_t>(8u, cur_gamma + 1u);
+    } else if (accepted * 2u < proposed.size()) {
+      cur_gamma = std::max<std::size_t>(2u, cur_gamma - 1u);
     }
   }
 

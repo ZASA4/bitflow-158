@@ -28,11 +28,9 @@ struct ModelConfig {
 };
 
 struct LayerWeights {
-  std::vector<int32_t> rms_attn;   // [dim]
-  std::vector<int32_t> rms_ffn;    // [dim]
+  std::vector<int32_t> rms_attn, rms_ffn;
   std::vector<uint8_t> wq, wk, wv, wo;
   std::vector<uint8_t> w_gate, w_up, w_down;
-  // Hardware-ready TILE16 interleaved mirrors (zero load-time repack).
   std::vector<uint8_t> wq_t16, wk_t16, wv_t16, wo_t16;
   std::vector<uint8_t> w_gate_t16, w_up_t16, w_down_t16;
 };
@@ -48,6 +46,32 @@ class Xoshiro256 {
 
 struct ForwardTrace {
   std::vector<std::vector<int32_t>> layer_outputs;
+};
+
+// Reusable zero-allocation scratchpad for single-token decode loops.
+struct ForwardScratch {
+  std::vector<int32_t> x, norm_x, q, k, v, attn_out, o_proj;
+  std::vector<int32_t> ffn_in, ffn_out, mid, g_buf, u_buf, x_final;
+  std::vector<int32_t> pk, pv;
+  std::vector<int64_t> acc_attn, ga, ua, da, acc_proj;
+  std::vector<int8_t> xi, hi;
+  void ensure(std::size_t dim, std::size_t hidden, std::size_t kv_dim,
+              std::size_t head_dim, std::size_t vocab) {
+    const std::size_t max_c = std::max({dim, hidden, vocab});
+    if (x.size() < dim) {
+      x.resize(dim); norm_x.resize(dim); q.resize(dim);
+      attn_out.resize(dim); o_proj.resize(dim);
+      ffn_in.resize(dim); ffn_out.resize(dim);
+      x_final.resize(dim); da.resize(dim);
+    }
+    if (k.size() < kv_dim) { k.resize(kv_dim); v.resize(kv_dim); pk.resize(kv_dim); pv.resize(kv_dim); }
+    if (acc_attn.size() < head_dim) acc_attn.resize(head_dim);
+    if (mid.size() < hidden) {
+      mid.resize(hidden); g_buf.resize(hidden); u_buf.resize(hidden);
+      ga.resize(hidden); ua.resize(hidden); hi.resize(hidden);
+    }
+    if (xi.size() < max_c) { xi.resize(max_c); acc_proj.resize(max_c); }
+  }
 };
 
 class TernaryTransformer {
@@ -73,12 +97,8 @@ class TernaryTransformer {
   std::vector<uint8_t>& mutable_lm_head() noexcept { return lm_head_; }
   std::vector<uint8_t>& mutable_lm_head_t16() noexcept { return lm_head_t16_; }
 
-  bool metal_available() const noexcept {
-    return gpu_ && gpu_->is_available();
-  }
-  std::string metal_device() const {
-    return gpu_ ? gpu_->device_name() : "none";
-  }
+  bool metal_available() const noexcept { return gpu_ && gpu_->is_available(); }
+  std::string metal_device() const { return gpu_ ? gpu_->device_name() : "none"; }
 
   StatusCode run_gemv(const uint8_t* w, std::size_t w_len, std::size_t rows,
                       std::size_t cols, const int8_t* x, int64_t* y,
@@ -95,8 +115,6 @@ class TernaryTransformer {
                            std::vector<int32_t>& out_logits,
                            ForwardTrace* trace = nullptr) const;
 
-  // Single-pass Batched GEMM forward across tokens[0..B-1] starting at start_pos.
-  // Reads every TILE16 weight byte ONCE across the entire batch!
   StatusCode forward_batch(const uint32_t* tokens, std::size_t batch,
                            uint32_t start_pos, uint64_t seq_id,
                            PagedKvCache& kv, BackendKind backend,
@@ -125,6 +143,7 @@ class TernaryTransformer {
   mutable LutArena arena_in_;
   mutable LutArena arena_hid_;
   mutable std::vector<LutArena> batch_arenas_;
+  mutable ForwardScratch scratch_;
 };
 
 }  // namespace bitflow

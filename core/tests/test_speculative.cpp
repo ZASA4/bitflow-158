@@ -50,9 +50,9 @@ BF_TEST(speculative_self_draft_full_acceptance_8layer) {
   const std::vector<uint32_t> prompt = {2, 3, 5, 7, 11};
   std::vector<uint32_t> ref_tokens, spec_tokens;
   bitflow::SpeculativeStats stats;
-  model.generate(prompt, 16, bitflow::BackendKind::kMultiThread, 0, true, ref_tokens);
+  model.generate(prompt, 64, bitflow::BackendKind::kMultiThread, 0, true, ref_tokens);
   BF_CHECK_EQ(static_cast<uint32_t>(bitflow::speculative_generate(
-                  model, prompt, 16, 1, 5, bitflow::BackendKind::kMultiThread,
+                  model, prompt, 64, 1, 8, bitflow::BackendKind::kMultiThread,
                   spec_tokens, &stats)),
               static_cast<uint32_t>(bitflow::StatusCode::kOk));
   BF_CHECK(spec_tokens == ref_tokens);
