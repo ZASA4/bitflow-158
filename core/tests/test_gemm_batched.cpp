@@ -14,7 +14,7 @@ BF_TEST(gemm_batched_zero_bit_parity_all_batches) {
   const std::array<std::pair<std::size_t, std::size_t>, 4> shapes = {{
       {1, 13}, {17, 67}, {128, 256}, {257, 513},
   }};
-  const std::array<std::size_t, 6> batches = {1, 2, 4, 5, 8, 16};
+  const std::array<std::size_t, 9> batches = {1, 2, 3, 4, 5, 7, 8, 12, 16};
 
   bitflow::ThreadPool pool(4);
   std::vector<bitflow::LutArena> arenas;

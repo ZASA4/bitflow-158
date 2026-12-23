@@ -10,6 +10,9 @@ SRC_CPP := $(wildcard core/src/*.cpp)
 TEST_CPP := $(wildcard core/tests/*.cpp)
 
 ifeq ($(UNAME_S),Darwin)
+  ifeq ($(UNAME_M),arm64)
+    CXXFLAGS_COMMON += -mcpu=native
+  endif
   PLATFORM_SRC := $(filter-out core/src/backend_gpu_portable.cpp,$(SRC_CPP))
   METAL_MM := $(wildcard core/src/backend_metal.mm)
   LDFLAGS_PLATFORM := -framework Metal -framework Foundation
