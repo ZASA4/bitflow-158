@@ -37,14 +37,35 @@ class PortableGpuBackend final : public GpuBackend {
     return StatusCode::kOk;
   }
 
+  StatusCode gemv_graph_execute(const int8_t* x, std::size_t x_len,
+                                const GpuProjectionOp* ops,
+                                std::size_t num_ops) override {
+    if (num_ops == 0) return StatusCode::kOk;
+    if (!x || !ops) return StatusCode::kInvalidArg;
+    for (std::size_t i = 0; i < num_ops; ++i) {
+      const StatusCode st = gemv_neon_tile16_x(
+          ops[i].tile16_fallback, ops[i].tile_len, ops[i].rows, ops[i].cols, x,
+          x_len, ops[i].y_out, ops[i].y_len);
+      if (st != StatusCode::kOk) return st;
+    }
+    return StatusCode::kOk;
+  }
+
   StatusCode gemm_tile16_registered(uint64_t, const uint8_t* tile16_fallback,
                                     std::size_t tile_len, std::size_t rows,
                                     std::size_t cols, const int8_t* x_batch,
                                     std::size_t batch, int64_t* c_out,
-                                    std::size_t c_len) override {
+                                    std::size_t c_len,
+                                    std::size_t repeat_iters) override {
     std::vector<LutArena> arenas;
-    return gemm_tile16_batched(tile16_fallback, tile_len, rows, cols, x_batch,
-                               batch, c_out, c_len, nullptr, arenas);
+    const std::size_t iters = repeat_iters > 0 ? repeat_iters : 1u;
+    for (std::size_t i = 0; i < iters; ++i) {
+      const StatusCode st =
+          gemm_tile16_batched(tile16_fallback, tile_len, rows, cols, x_batch,
+                              batch, c_out, c_len, nullptr, arenas);
+      if (st != StatusCode::kOk) return st;
+    }
+    return StatusCode::kOk;
   }
 };
 
