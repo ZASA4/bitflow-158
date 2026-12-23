@@ -16,9 +16,11 @@ BF_TEST(gpu_backend_zero_bit_parity_large_shapes) {
   BF_CHECK(!gpu->device_name().empty());
 
   std::mt19937 rng(0x6D657461u);
-  const std::array<std::pair<std::size_t, std::size_t>, 3> shapes = {{
+  const std::array<std::pair<std::size_t, std::size_t>, 5> shapes = {{
       {1024, 1024},
       {2048, 512},
+      {4096, 4096},
+      {4096, 11008},
       {257, 513},
   }};
 
@@ -58,8 +60,8 @@ BF_TEST(gpu_backend_zero_bit_parity_large_shapes) {
     BF_CHECK_EQ(std::memcmp(y_scalar.data(), y_gpu.data(), rows * sizeof(int64_t)), 0);
     BF_CHECK_EQ(std::memcmp(y_scalar.data(), y_t16.data(), rows * sizeof(int64_t)), 0);
 
-    // Batched GEMM parity (B = 4).
-    const std::size_t batch = 4;
+    // Batched GEMM parity (B = 8).
+    const std::size_t batch = 8;
     std::vector<int8_t> xb(batch * cols);
     for (auto& v : xb) v = static_cast<int8_t>(static_cast<int>(rng() % 256u) - 128);
     std::vector<int64_t> c_ref(batch * rows, 0), c_gpu(batch * rows, 0);

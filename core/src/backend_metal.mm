@@ -20,10 +20,7 @@ namespace bitflow {
 namespace {
 
 bool checked_mul_sz(std::size_t a, std::size_t b, std::size_t& out) noexcept {
-  if (a == 0 || b == 0) {
-    out = 0;
-    return true;
-  }
+  if (a == 0 || b == 0) { out = 0; return true; }
   if (a > std::numeric_limits<std::size_t>::max() / b) return false;
   out = a * b;
   return true;
@@ -50,13 +47,15 @@ class MetalGpuBackend final : public GpuBackend {
                                                    error:&err];
       if (!lib || err) return;
       id<MTLFunction> f_leg = [lib newFunctionWithName:@"bf158_gemv_trit5"];
+      id<MTLFunction> f_lut = [lib newFunctionWithName:@"bf158_build_split_luts"];
       id<MTLFunction> f_t16 = [lib newFunctionWithName:@"bf158_gemv_tile16_tmac"];
       id<MTLFunction> f_gemm = [lib newFunctionWithName:@"bf158_gemm_tile16_tmac"];
-      if (!f_leg || !f_t16 || !f_gemm) return;
+      if (!f_leg || !f_lut || !f_t16 || !f_gemm) return;
       p_legacy_ = [device_ newComputePipelineStateWithFunction:f_leg error:&err];
+      p_lut_ = [device_ newComputePipelineStateWithFunction:f_lut error:&err];
       p_tile16_ = [device_ newComputePipelineStateWithFunction:f_t16 error:&err];
       p_gemm_ = [device_ newComputePipelineStateWithFunction:f_gemm error:&err];
-      if (!p_legacy_ || !p_tile16_ || !p_gemm_ || err) return;
+      if (!p_legacy_ || !p_lut_ || !p_tile16_ || !p_gemm_ || err) return;
       const char* cname = [[device_ name] UTF8String];
       device_name_ = cname ? std::string(cname) : "apple_metal";
       available_ = true;
@@ -102,7 +101,7 @@ class MetalGpuBackend final : public GpuBackend {
 
     std::lock_guard<std::mutex> lk(mu_);
     @autoreleasepool {
-      ensure_scratch(cols, rows * sizeof(int64_t));
+      ensure_scratch(cols, rows * sizeof(int64_t), 0, 0);
       id<MTLBuffer> bw = [device_ newBufferWithBytes:w_packed length:need_w options:MTLResourceStorageModeShared];
       if (!bw || !sx_ || !sy_ || !serr_) return StatusCode::kOutOfMemory;
       std::memcpy([sx_ contents], x, cols);
@@ -141,25 +140,37 @@ class MetalGpuBackend final : public GpuBackend {
     auto it = reg_buffers_.find(handle);
     if (it == reg_buffers_.end()) return fallback_gemv(fb, flen, rows, cols, x, x_len, y, y_len, repeat_iters);
     @autoreleasepool {
-      ensure_scratch(cols, rows * sizeof(int64_t));
+      const std::size_t kg = packed_row_bytes(cols);
+      ensure_scratch(cols, rows * sizeof(int64_t), kg * 32u * sizeof(int16_t), kg * 16u * sizeof(int16_t));
       std::memcpy([sx_ contents], x, cols);
       *static_cast<uint32_t*>([serr_ contents]) = 0u;
       const uint32_t ur = static_cast<uint32_t>(rows), uc = static_cast<uint32_t>(cols);
-      const uint32_t ug = static_cast<uint32_t>(packed_row_bytes(cols));
-      const NSUInteger tg = 128u, ntgs = (rows + 15u) >> 4;
+      const uint32_t ug = static_cast<uint32_t>(kg);
+      const NSUInteger n_tiles = (rows + 15u) >> 4;
+      const NSUInteger ntgs = (n_tiles + 3u) >> 2;
       id<MTLCommandBuffer> cmd = [queue_ commandBuffer];
-      id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+      id<MTLComputeCommandEncoder> enc =
+          [cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+      [enc setComputePipelineState:p_lut_];
+      [enc setBuffer:sx_ offset:0 atIndex:0];
+      [enc setBuffer:sl27_ offset:0 atIndex:1];
+      [enc setBuffer:sl9_ offset:0 atIndex:2];
+      [enc setBytes:&uc length:4 atIndex:3];
+      [enc setBytes:&ug length:4 atIndex:4];
+      const NSUInteger lut_tg = (kg < 64u) ? kg : 64u;
+      [enc dispatchThreads:MTLSizeMake(kg, 1, 1) threadsPerThreadgroup:MTLSizeMake(lut_tg, 1, 1)];
+      [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
       [enc setComputePipelineState:p_tile16_];
       [enc setBuffer:it->second offset:0 atIndex:0];
-      [enc setBuffer:sx_ offset:0 atIndex:1];
-      [enc setBuffer:sy_ offset:0 atIndex:2];
-      [enc setBytes:&ur length:4 atIndex:3];
-      [enc setBytes:&uc length:4 atIndex:4];
+      [enc setBuffer:sl27_ offset:0 atIndex:1];
+      [enc setBuffer:sl9_ offset:0 atIndex:2];
+      [enc setBuffer:sy_ offset:0 atIndex:3];
+      [enc setBytes:&ur length:4 atIndex:4];
       [enc setBytes:&ug length:4 atIndex:5];
       [enc setBuffer:serr_ offset:0 atIndex:6];
       const std::size_t iters = repeat_iters > 0 ? repeat_iters : 1u;
       for (std::size_t i = 0; i < iters; ++i) {
-        [enc dispatchThreadgroups:MTLSizeMake(ntgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(ntgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
       }
       [enc endEncoding];
       [cmd commit];
@@ -188,25 +199,36 @@ class MetalGpuBackend final : public GpuBackend {
       return gemm_tile16_batched(fb, flen, rows, cols, xb, batch, c_out, c_len, nullptr, a);
     }
     @autoreleasepool {
+      const std::size_t kg = packed_row_bytes(cols);
       const std::size_t xbytes = batch * cols, ybytes = batch * rows * sizeof(int64_t);
-      ensure_scratch(xbytes, ybytes);
+      ensure_scratch(xbytes, ybytes, batch * kg * 32u * sizeof(int16_t), batch * kg * 16u * sizeof(int16_t));
       std::memcpy([sx_ contents], xb, xbytes);
       *static_cast<uint32_t*>([serr_ contents]) = 0u;
       const uint32_t ur = static_cast<uint32_t>(rows), uc = static_cast<uint32_t>(cols);
-      const uint32_t ug = static_cast<uint32_t>(packed_row_bytes(cols)), ub = static_cast<uint32_t>(batch);
-      const NSUInteger tg = 64u, ntgs = (rows + tg - 1u) / tg;
+      const uint32_t ug = static_cast<uint32_t>(kg), ub = static_cast<uint32_t>(batch);
+      const NSUInteger ntgs = (rows + 15u) >> 4, b_groups = (batch + 3u) >> 2;
       id<MTLCommandBuffer> cmd = [queue_ commandBuffer];
-      id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+      id<MTLComputeCommandEncoder> enc =
+          [cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+      [enc setComputePipelineState:p_lut_];
+      [enc setBuffer:sx_ offset:0 atIndex:0];
+      [enc setBuffer:sl27_ offset:0 atIndex:1];
+      [enc setBuffer:sl9_ offset:0 atIndex:2];
+      [enc setBytes:&uc length:4 atIndex:3];
+      [enc setBytes:&ug length:4 atIndex:4];
+      const NSUInteger lut_tg = (kg < 64u) ? kg : 64u;
+      [enc dispatchThreads:MTLSizeMake(kg, batch, 1) threadsPerThreadgroup:MTLSizeMake(lut_tg, 1, 1)];
+      [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
       [enc setComputePipelineState:p_gemm_];
       [enc setBuffer:it->second offset:0 atIndex:0];
-      [enc setBuffer:sx_ offset:0 atIndex:1];
-      [enc setBuffer:sy_ offset:0 atIndex:2];
-      [enc setBytes:&ur length:4 atIndex:3];
-      [enc setBytes:&uc length:4 atIndex:4];
+      [enc setBuffer:sl27_ offset:0 atIndex:1];
+      [enc setBuffer:sl9_ offset:0 atIndex:2];
+      [enc setBuffer:sy_ offset:0 atIndex:3];
+      [enc setBytes:&ur length:4 atIndex:4];
       [enc setBytes:&ug length:4 atIndex:5];
       [enc setBytes:&ub length:4 atIndex:6];
       [enc setBuffer:serr_ offset:0 atIndex:7];
-      [enc dispatchThreadgroups:MTLSizeMake(ntgs, batch, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+      [enc dispatchThreadgroups:MTLSizeMake(ntgs, b_groups, 1) threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
       [enc endEncoding];
       [cmd commit];
       [cmd waitUntilCompleted];
@@ -217,11 +239,9 @@ class MetalGpuBackend final : public GpuBackend {
   }
 
  private:
-  static StatusCode fallback_gemv(const uint8_t* fb, std::size_t flen,
-                                  std::size_t rows, std::size_t cols,
-                                  const int8_t* x, std::size_t x_len,
-                                  int64_t* y, std::size_t y_len,
-                                  std::size_t repeat_iters) {
+  static StatusCode fallback_gemv(const uint8_t* fb, std::size_t flen, std::size_t rows,
+                                  std::size_t cols, const int8_t* x, std::size_t x_len,
+                                  int64_t* y, std::size_t y_len, std::size_t repeat_iters) {
     for (std::size_t i = 0; i < (repeat_iters > 0 ? repeat_iters : 1u); ++i) {
       const StatusCode st = gemv_neon_tile16_x(fb, flen, rows, cols, x, x_len, y, y_len);
       if (st != StatusCode::kOk) return st;
@@ -229,15 +249,11 @@ class MetalGpuBackend final : public GpuBackend {
     return StatusCode::kOk;
   }
 
-  void ensure_scratch(std::size_t xbytes, std::size_t ybytes) {
-    if (!sx_ || sx_cap_ < xbytes) {
-      sx_cap_ = xbytes;
-      sx_ = [device_ newBufferWithLength:xbytes options:MTLResourceStorageModeShared];
-    }
-    if (!sy_ || sy_cap_ < ybytes) {
-      sy_cap_ = ybytes;
-      sy_ = [device_ newBufferWithLength:ybytes options:MTLResourceStorageModeShared];
-    }
+  void ensure_scratch(std::size_t xbytes, std::size_t ybytes, std::size_t l27b, std::size_t l9b) {
+    if (!sx_ || sx_cap_ < xbytes) { sx_cap_ = xbytes; sx_ = [device_ newBufferWithLength:xbytes options:MTLResourceStorageModeShared]; }
+    if (!sy_ || sy_cap_ < ybytes) { sy_cap_ = ybytes; sy_ = [device_ newBufferWithLength:ybytes options:MTLResourceStorageModeShared]; }
+    if (l27b > 0 && (!sl27_ || sl27_cap_ < l27b)) { sl27_cap_ = l27b; sl27_ = [device_ newBufferWithLength:l27b options:MTLResourceStorageModeShared]; }
+    if (l9b > 0 && (!sl9_ || sl9_cap_ < l9b)) { sl9_cap_ = l9b; sl9_ = [device_ newBufferWithLength:l9b options:MTLResourceStorageModeShared]; }
     if (!serr_) serr_ = [device_ newBufferWithLength:4 options:MTLResourceStorageModeShared];
   }
 
@@ -245,9 +261,9 @@ class MetalGpuBackend final : public GpuBackend {
   std::string device_name_ = "none";
   id<MTLDevice> device_ = nil;
   id<MTLCommandQueue> queue_ = nil;
-  id<MTLComputePipelineState> p_legacy_ = nil, p_tile16_ = nil, p_gemm_ = nil;
-  id<MTLBuffer> sx_ = nil, sy_ = nil, serr_ = nil;
-  std::size_t sx_cap_ = 0, sy_cap_ = 0;
+  id<MTLComputePipelineState> p_legacy_ = nil, p_lut_ = nil, p_tile16_ = nil, p_gemm_ = nil;
+  id<MTLBuffer> sx_ = nil, sy_ = nil, sl27_ = nil, sl9_ = nil, serr_ = nil;
+  std::size_t sx_cap_ = 0, sy_cap_ = 0, sl27_cap_ = 0, sl9_cap_ = 0;
   uint64_t next_handle_ = 1;
   std::unordered_map<uint64_t, id<MTLBuffer>> reg_buffers_;
   std::mutex mu_;
