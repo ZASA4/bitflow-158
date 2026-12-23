@@ -1,0 +1,10 @@
+build/
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+*.o
+*.d
+*.dylib
+*.so
+/tmp/bf158_*.log
