@@ -80,6 +80,24 @@ int32_t bf158_generate_stream(bf158_handle_t* handle, const char* prompt_utf8,
                               double* out_tok_per_sec, char* receipt_json_out,
                               size_t receipt_json_cap);
 
+/* Phase 4 GGUF v3 import, RFC 8032 Ed25519 attestation & continuous batching. */
+int32_t bf158_convert_gguf(const char* in_path, const char* out_path,
+                           uint64_t* out_tensors, uint64_t* out_bytes_written);
+
+int32_t bf158_attestation_pubkey_hex(bf158_handle_t* handle, char* out_hex,
+                                     size_t out_cap);
+
+int32_t bf158_sign_receipt(bf158_handle_t* handle, const char* receipt_json,
+                           char* out_cert_json, size_t out_cap);
+
+int32_t bf158_verify_attestation(const char* cert_json, const char* pubkey_hex);
+
+int32_t bf158_batch_generate(bf158_handle_t* handle,
+                             const char* const* prompts_utf8,
+                             size_t num_prompts, size_t max_new_tokens,
+                             uint32_t backend, uint64_t seed,
+                             char* out_json, size_t out_cap);
+
 #ifdef __cplusplus
 }
 #endif

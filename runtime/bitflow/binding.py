@@ -7,7 +7,10 @@ import json
 from typing import Any
 
 from .abi_loader import (
+    BACKEND_AUTO,
+    BACKEND_I2S_SDOT,
     BACKEND_METAL,
+    BACKEND_METAL_GRAPH,
     BACKEND_MT,
     BACKEND_NEON,
     BACKEND_SCALAR,
@@ -18,7 +21,10 @@ from .abi_loader import (
 )
 
 __all__ = [
+    "BACKEND_AUTO",
+    "BACKEND_I2S_SDOT",
     "BACKEND_METAL",
+    "BACKEND_METAL_GRAPH",
     "BACKEND_MT",
     "BACKEND_NEON",
     "BACKEND_SCALAR",
@@ -233,3 +239,39 @@ class BitFlowEngine:
         if rc != 0:
             raise BitFlowError(rc, "generate_stream")
         return float(tok_s.value), json.loads(receipt_buf.value.decode("utf-8"))
+
+    @staticmethod
+    def convert_gguf(in_path: str, out_path: str, lib_path: str | None = None) -> dict[str, int]:
+        lib = load_cdll(lib_path)
+        n_t, n_b = ctypes.c_uint64(0), ctypes.c_uint64(0)
+        rc = lib.bf158_convert_gguf(in_path.encode("utf-8"), out_path.encode("utf-8"), ctypes.byref(n_t), ctypes.byref(n_b))
+        if rc != 0:
+            raise BitFlowError(rc, "convert_gguf")
+        return {"tensors_converted": int(n_t.value), "bytes_written": int(n_b.value)}
+
+    def attestation_pubkey_hex(self) -> str:
+        buf = ctypes.create_string_buffer(128)
+        rc = self._lib.bf158_attestation_pubkey_hex(self._handle, buf, len(buf))
+        if rc != 0:
+            raise BitFlowError(rc, "attestation_pubkey_hex")
+        return buf.value.decode("utf-8")
+
+    def sign_receipt(self, receipt: dict[str, Any] | str) -> dict[str, Any]:
+        raw = receipt if isinstance(receipt, str) else json.dumps(receipt)
+        buf = ctypes.create_string_buffer(32768)
+        rc = self._lib.bf158_sign_receipt(self._handle, raw.encode("utf-8"), buf, len(buf))
+        if rc != 0:
+            raise BitFlowError(rc, "sign_receipt")
+        return json.loads(buf.value.decode("utf-8"))
+
+    def verify_attestation(self, cert: dict[str, Any] | str, pubkey_hex: str) -> bool:
+        raw = cert if isinstance(cert, str) else json.dumps(cert)
+        return self._lib.bf158_verify_attestation(raw.encode("utf-8"), pubkey_hex.encode("utf-8")) == 0
+
+    def batch_generate(self, prompts: list[str], max_new_tokens: int = 8, backend: int = BACKEND_MT, seed: int = 42) -> dict[str, Any]:
+        arr = (ctypes.c_char_p * len(prompts))(*[p.encode("utf-8") for p in prompts])
+        buf = ctypes.create_string_buffer(max(65536, len(prompts) * 16384))
+        rc = self._lib.bf158_batch_generate(self._handle, arr, len(prompts), max_new_tokens, backend, seed, buf, len(buf))
+        if rc != 0:
+            raise BitFlowError(rc, "batch_generate")
+        return json.loads(buf.value.decode("utf-8"))

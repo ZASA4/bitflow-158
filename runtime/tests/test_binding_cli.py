@@ -105,6 +105,42 @@ class TestBindingAndCli(unittest.TestCase):
             self.assertGreater(res["bytes_written"], 64)
             self.assertTrue(os.path.isfile(out_p))
 
+    def test_cli_gguf_convert_and_attestation(self) -> None:
+        import os
+        import struct
+        import tempfile
+
+        name = b"w0"
+        f32 = struct.pack("<6f", -1.0, 0.0, 1.0, 0.9, -0.9, 0.05)
+        buf = bytearray(b"GGUF")
+        buf += struct.pack("<IQQ", 3, 1, 0)
+        buf += struct.pack("<Q", len(name)) + name
+        buf += struct.pack("<IQQIQ", 2, 3, 2, 0, 0)
+        while len(buf) & 31:
+            buf.append(0)
+        buf += f32
+        with tempfile.TemporaryDirectory() as td:
+            in_g = os.path.join(td, "m.gguf")
+            out_b = os.path.join(td, "m.bf158")
+            with open(in_g, "wb") as f:
+                f.write(buf)
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(cli_main(["convert", "--in", in_g, "--out", out_b]), 0)
+            self.assertEqual(json.loads(out.getvalue())["tensors_converted"], 1)
+
+        with BitFlowEngine(config=ModelConfig(vocab_size=32, dim=16, hidden_dim=32, n_layers=2)) as eng:
+            _, rec = eng.generate([1, 2, 3], 3)
+            cert = eng.sign_receipt(rec)
+            pk = eng.attestation_pubkey_hex()
+            self.assertTrue(eng.verify_attestation(cert, pk))
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(cli_main(["attest", "--verify", json.dumps(cert), "--pubkey", pk]), 0)
+            self.assertTrue(json.loads(out.getvalue())["verified"])
+            batch_res = eng.batch_generate(["hello", "world"], max_new_tokens=3)
+            self.assertEqual(batch_res["peak_batch_size"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

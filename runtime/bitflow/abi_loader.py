@@ -11,6 +11,9 @@ BACKEND_SCALAR = 0
 BACKEND_NEON = 1
 BACKEND_MT = 2
 BACKEND_METAL = 3
+BACKEND_I2S_SDOT = 4
+BACKEND_METAL_GRAPH = 5
+BACKEND_AUTO = 6
 
 
 class BitFlowError(RuntimeError):
@@ -125,6 +128,20 @@ def load_cdll(lib_path: str | None = None) -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_double), cp, sz,
     ]
     lib.bf158_generate_stream.restype = i32
+    lib.bf158_convert_gguf.argtypes = [
+        cp, cp, ctypes.POINTER(u64), ctypes.POINTER(u64),
+    ]
+    lib.bf158_convert_gguf.restype = i32
+    lib.bf158_attestation_pubkey_hex.argtypes = [vp, cp, sz]
+    lib.bf158_attestation_pubkey_hex.restype = i32
+    lib.bf158_sign_receipt.argtypes = [vp, cp, cp, sz]
+    lib.bf158_sign_receipt.restype = i32
+    lib.bf158_verify_attestation.argtypes = [cp, cp]
+    lib.bf158_verify_attestation.restype = i32
+    lib.bf158_batch_generate.argtypes = [
+        vp, ctypes.POINTER(cp), sz, sz, u32, u64, cp, sz,
+    ]
+    lib.bf158_batch_generate.restype = i32
     return lib
 
 

@@ -107,7 +107,7 @@ int32_t bf158_generate(bf158_handle_t* handle, const uint32_t* prompt,
                        size_t* out_tokens_len, char* receipt_json_out,
                        size_t receipt_json_cap) {
   try {
-    if (!handle || !prompt || prompt_len == 0 || backend > 3u) {
+    if (!handle || !prompt || prompt_len == 0 || backend > 6u) {
       return static_cast<int32_t>(bitflow::StatusCode::kInvalidArg);
     }
     if (max_new_tokens > 0 && (!out_tokens || out_tokens_cap < max_new_tokens)) {

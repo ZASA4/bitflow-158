@@ -86,7 +86,7 @@ int32_t bf158_generate_text(bf158_handle_t* handle, const char* prompt_utf8,
                             size_t* out_tokens_len, double* out_tok_per_sec,
                             char* receipt_json_out, size_t receipt_json_cap) {
   try {
-    if (!handle || !prompt_utf8 || backend > 3u) {
+    if (!handle || !prompt_utf8 || backend > 6u) {
       return static_cast<int32_t>(bitflow::StatusCode::kInvalidArg);
     }
     auto* hv = reinterpret_cast<bf158_handle_view*>(handle);
@@ -168,7 +168,7 @@ int32_t bf158_generate_stream(bf158_handle_t* handle, const char* prompt_utf8,
                               double* out_tok_per_sec, char* receipt_json_out,
                               size_t receipt_json_cap) {
   try {
-    if (!handle || !prompt_utf8 || backend > 3u) {
+    if (!handle || !prompt_utf8 || backend > 6u) {
       return static_cast<int32_t>(bitflow::StatusCode::kInvalidArg);
     }
     std::vector<uint32_t> tokens(max_new_tokens > 0 ? max_new_tokens : 1u, 0);

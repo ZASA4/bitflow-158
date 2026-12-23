@@ -122,6 +122,42 @@ class TestHttpServer(unittest.TestCase):
         code, ver = self._post("/v1/verify", {"merkle_receipt": final_evt["merkle_receipt"]})
         self.assertEqual(code, 200)
         self.assertTrue(ver["verified"])
+        self.assertIn("attestation", final_evt)
+        code, pk_res = self._get("/v1/attestation/pubkey")
+        self.assertEqual(code, 200)
+        self.assertEqual(pk_res["algorithm"], "ed25519")
+        code, att_ok = self._post("/v1/verify", {"attestation": final_evt["attestation"], "pubkey_hex": pk_res["pubkey_hex"]})
+        self.assertEqual(code, 200)
+        self.assertTrue(att_ok["valid"])
+        bad_att = dict(final_evt["attestation"])
+        sig = bad_att["signature_hex"]
+        bad_att["signature_hex"] = ("1" if sig[0] == "0" else "0") + sig[1:]
+        code, att_bad = self._post("/v1/verify", {"attestation": bad_att, "pubkey_hex": pk_res["pubkey_hex"]})
+        self.assertEqual(code, 400)
+        self.assertFalse(att_bad["valid"])
+
+    def test_metrics_and_concurrent_requests(self) -> None:
+        errs: list[Exception] = []
+
+        def worker(i: int) -> None:
+            try:
+                c, r = self._post("/v1/completions", {"prompt": [1, 2, (i % 8) + 1], "max_tokens": 3})
+                if c != 200 or "attestation" not in r:
+                    errs.append(RuntimeError(f"bad response {c}"))
+            except Exception as ex:  # pragma: no cover
+                errs.append(ex)
+
+        ts = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(timeout=5)
+        self.assertEqual(errs, [])
+        with urllib.request.urlopen(f"{self.base}/metrics") as resp:
+            self.assertEqual(resp.status, 200)
+            txt = resp.read().decode("utf-8")
+        self.assertIn("bitflow_tokens_per_second", txt)
+        self.assertIn("bitflow_verified_attestations_total", txt)
 
 
 if __name__ == "__main__":

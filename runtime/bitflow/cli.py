@@ -8,7 +8,10 @@ import sys
 from typing import Sequence
 
 from .binding import (
+    BACKEND_AUTO,
+    BACKEND_I2S_SDOT,
     BACKEND_METAL,
+    BACKEND_METAL_GRAPH,
     BACKEND_MT,
     BACKEND_NEON,
     BACKEND_SCALAR,
@@ -21,6 +24,9 @@ _BACKEND_MAP = {
     "neon": BACKEND_NEON,
     "mt": BACKEND_MT,
     "metal": BACKEND_METAL,
+    "i2s": BACKEND_I2S_SDOT,
+    "metal-graph": BACKEND_METAL_GRAPH,
+    "auto": BACKEND_AUTO,
 }
 
 
@@ -62,9 +68,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--port", type=int, default=8080)
     p_srv.add_argument("--model", default=None)
 
-    p_cvt = sub.add_parser("convert", help="Convert .safetensors to .bf158 TILE16")
-    p_cvt.add_argument("--in", dest="in_path", required=True, help="Input .safetensors path")
+    p_cvt = sub.add_parser("convert", help="Convert .safetensors or .gguf to .bf158 TILE16")
+    p_cvt.add_argument("--in", dest="in_path", required=True, help="Input .safetensors/.gguf path")
     p_cvt.add_argument("--out", dest="out_path", required=True, help="Output .bf158 path")
+
+    p_att = sub.add_parser("attest", help="Verify an Ed25519 inference certificate")
+    p_att.add_argument("--verify", required=True, help="Certificate JSON string or @file")
+    p_att.add_argument("--pubkey", required=True, help="Ed25519 public key hex")
+
+    p_bb = sub.add_parser("bench-batch", help="Run continuous batching throughput check")
+    p_bb.add_argument("--requests", type=int, default=8)
+    p_bb.add_argument("--max-tokens", type=int, default=8)
 
     return parser
 
@@ -163,8 +177,30 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0 if ok else 2
 
     if args.command == "convert":
-        stats = BitFlowEngine.convert_safetensors(args.in_path, args.out_path)
+        if args.in_path.lower().endswith(".gguf"):
+            stats = BitFlowEngine.convert_gguf(args.in_path, args.out_path)
+        else:
+            stats = BitFlowEngine.convert_safetensors(args.in_path, args.out_path)
         print(json.dumps({"in": args.in_path, "out": args.out_path, **stats}, indent=2))
+        return 0
+
+    if args.command == "attest":
+        raw = args.verify
+        if raw.startswith("@"):
+            with open(raw[1:], "r", encoding="utf-8") as f:
+                raw = f.read()
+        with BitFlowEngine() as eng:
+            ok = eng.verify_attestation(raw, args.pubkey)
+            print(json.dumps({"verified": ok, "algorithm": "ed25519"}))
+            return 0 if ok else 2
+
+    if args.command == "bench-batch":
+        prompts = [f"BitFlow request {i}" for i in range(max(1, args.requests))]
+        with BitFlowEngine() as eng:
+            res = eng.batch_generate(prompts, max_new_tokens=args.max_tokens)
+            print(json.dumps({"requests": len(prompts), "peak_batch_size": res["peak_batch_size"],
+                              "tokens_per_sec": round(res["tokens_per_sec"], 2),
+                              "radix_hits": res["radix_hits"]}, indent=2))
         return 0
 
     if args.command == "serve":
