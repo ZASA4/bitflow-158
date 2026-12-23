@@ -20,15 +20,13 @@ namespace bitflow {
 //   sum9(r)  = int16_t(uint16_t(lo9[r])  | (uint16_t(hi9[r])  << 8))
 // Exact for all int8 activations [-128, 127]:
 //   sum27 in [-384, 381], sum9 in [-256, 254], total in [-640, 635].
-struct alignas(kCacheLine) LutGroupSplit {
+struct alignas(32) LutGroupSplit {
   uint8_t lo27[32];
   uint8_t hi27[32];
   uint8_t lo9[16];
   uint8_t hi9[16];
 };
-static_assert(sizeof(LutGroupSplit) == 128 || sizeof(LutGroupSplit) == 96 ||
-                  sizeof(LutGroupSplit) == 128,
-              "LutGroupSplit size check");
+static_assert(sizeof(LutGroupSplit) == 96, "LutGroupSplit must be 96 bytes");
 
 struct alignas(16) Lut243Group {
   int16_t v[243];

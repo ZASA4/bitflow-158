@@ -65,7 +65,7 @@ BF_TEST(gemv_neon_zero_bit_parity_50_shapes) {
 BF_TEST(gemv_neon_tile16_large_prime_and_4096) {
   std::mt19937 rng(0x4096158u);
   const std::vector<std::pair<std::size_t, std::size_t>> shapes = {
-      {257, 1021}, {1024, 1024}, {4096, 256},
+      {257, 1021}, {96, 313}, {1024, 1024}, {4096, 256}, {4096, 11008},
   };
   for (const auto& [rows, cols] : shapes) {
     const std::size_t kg = bitflow::packed_row_bytes(cols);

@@ -60,6 +60,8 @@ class ThreadPool {
     char pad[56];
   };
 
+  static void gemv_zero_out(std::size_t rows, int64_t* y,
+                            std::size_t y_len) noexcept;
   using PartitionFn = void (*)(void* ctx, std::size_t tid, std::size_t nthreads);
   void run_barrier(PartitionFn fn, void* ctx);
   void worker_loop(std::size_t tid);

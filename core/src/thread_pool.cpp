@@ -172,18 +172,13 @@ void ThreadPool::worker_loop(std::size_t tid) {
 }
 
 void ThreadPool::run_barrier(PartitionFn fn, void* ctx) {
-  if (worker_count_ == 1) {
-    fn(ctx, 0, 1);
-    return;
-  }
+  if (worker_count_ == 1) { fn(ctx, 0, 1); return; }
   std::lock_guard<std::mutex> dlk(dispatch_mu_);
   current_fn_ = fn;
   current_ctx_ = ctx;
   const uint64_t next = work_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
   work_epoch_.notify_all();
-
   fn(ctx, 0, worker_count_);
-
   for (std::size_t tid = 1; tid < worker_count_; ++tid) {
     auto& done = slots_[tid]->done_epoch;
     if (done.load(std::memory_order_acquire) < next) {
@@ -192,10 +187,9 @@ void ThreadPool::run_barrier(PartitionFn fn, void* ctx) {
         if (done.load(std::memory_order_acquire) >= next) break;
       }
     }
-    uint64_t d = done.load(std::memory_order_acquire);
-    while (d < next) {
+    for (uint64_t d = done.load(std::memory_order_acquire); d < next;
+         d = done.load(std::memory_order_acquire)) {
       done.wait(d, std::memory_order_acquire);
-      d = done.load(std::memory_order_acquire);
     }
   }
 }
@@ -215,33 +209,29 @@ void ThreadPool::submit(std::function<void()> task) {
 
 void ThreadPool::wait_all() {
   std::vector<std::function<void()>> batch;
-  {
-    std::lock_guard<std::mutex> lk(submit_mu_);
-    batch.swap(submitted_);
-  }
+  { std::lock_guard<std::mutex> lk(submit_mu_); batch.swap(submitted_); }
   if (batch.empty()) return;
   SubmittedCtx ctx{&batch};
   run_barrier(&exec_submitted, &ctx);
 }
 
-StatusCode ThreadPool::gemv_parallel(const uint8_t* w_packed,
-                                     std::size_t w_len, std::size_t rows,
-                                     std::size_t cols, const int8_t* x,
-                                     std::size_t x_len, int64_t* y,
-                                     std::size_t y_len) {
-  if (rows == 0 || cols == 0) {
-    if (rows > 0 && y && y_len >= rows) {
-      for (std::size_t r = 0; r < rows; ++r) y[r] = 0;
-    }
-    return StatusCode::kOk;
+void ThreadPool::gemv_zero_out(std::size_t rows, int64_t* y,
+                               std::size_t y_len) noexcept {
+  if (rows > 0 && y && y_len >= rows) {
+    for (std::size_t r = 0; r < rows; ++r) y[r] = 0;
   }
+}
+
+StatusCode ThreadPool::gemv_parallel(const uint8_t* w_packed, std::size_t w_len,
+                                     std::size_t rows, std::size_t cols,
+                                     const int8_t* x, std::size_t x_len,
+                                     int64_t* y, std::size_t y_len) {
+  if (rows == 0 || cols == 0) { gemv_zero_out(rows, y, y_len); return StatusCode::kOk; }
   if (!w_packed || !x || !y) return StatusCode::kInvalidArg;
   const std::size_t rbytes = packed_row_bytes(cols);
   std::size_t need_w = 0;
   if (!checked_mul_sz(rows, rbytes, need_w)) return StatusCode::kOverflow;
-  if (w_len < need_w || x_len < cols || y_len < rows) {
-    return StatusCode::kOutOfRange;
-  }
+  if (w_len < need_w || x_len < cols || y_len < rows) return StatusCode::kOutOfRange;
   LegacyGemvCtx ctx{w_packed, rbytes, rows, cols, x, y};
   run_barrier(&exec_legacy_gemv, &ctx);
   return static_cast<StatusCode>(ctx.first_err.load(std::memory_order_acquire));
@@ -252,18 +242,12 @@ StatusCode ThreadPool::gemv_tile16_parallel(const uint8_t* tile16,
                                             std::size_t rows, std::size_t cols,
                                             const LutArena& arena, int64_t* y,
                                             std::size_t y_len) {
-  if (rows == 0 || cols == 0) {
-    if (rows > 0 && y && y_len >= rows) {
-      for (std::size_t r = 0; r < rows; ++r) y[r] = 0;
-    }
-    return StatusCode::kOk;
-  }
+  if (rows == 0 || cols == 0) { gemv_zero_out(rows, y, y_len); return StatusCode::kOk; }
   if (!tile16 || !y) return StatusCode::kInvalidArg;
   const std::size_t kg = packed_row_bytes(cols);
   const std::size_t n_tiles = tile16_row_tiles(rows);
   std::size_t tk = 0, need = 0;
-  if (!checked_mul_sz(n_tiles, kg, tk) ||
-      !checked_mul_sz(tk, kTileRows, need)) {
+  if (!checked_mul_sz(n_tiles, kg, tk) || !checked_mul_sz(tk, kTileRows, need)) {
     return StatusCode::kOverflow;
   }
   if (tile_len < need || y_len < rows) return StatusCode::kOutOfRange;
@@ -278,12 +262,7 @@ StatusCode ThreadPool::gemv_tile16_parallel_x(const uint8_t* tile16,
                                               std::size_t cols, const int8_t* x,
                                               std::size_t x_len, int64_t* y,
                                               std::size_t y_len) {
-  if (rows == 0 || cols == 0) {
-    if (rows > 0 && y && y_len >= rows) {
-      for (std::size_t r = 0; r < rows; ++r) y[r] = 0;
-    }
-    return StatusCode::kOk;
-  }
+  if (rows == 0 || cols == 0) { gemv_zero_out(rows, y, y_len); return StatusCode::kOk; }
   if (!x || x_len < cols) return StatusCode::kInvalidArg;
   thread_local LutArena tls_arena;
   tls_arena.ensure_capacity(packed_row_bytes(cols));

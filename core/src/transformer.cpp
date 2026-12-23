@@ -181,13 +181,10 @@ StatusCode TernaryTransformer::forward_token(
       }
     }
     if ((st = proj_q16(lw.wo, lw.wo_t16, dim, dim, attn_out, o_proj)) != StatusCode::kOk) return st;
-    for (std::size_t i = 0; i < dim; ++i) {
+    for (std::size_t i = 0; i < dim; ++i)
       x[i] = clamp_i32(static_cast<int64_t>(x[i]) + (static_cast<int64_t>(o_proj[i]) >> res_shift));
-    }
-
     std::vector<int32_t> ffn_in(dim, 0), ffn_out(dim, 0);
-    st = rmsnorm_q16(x.data(), lw.rms_ffn.data(), dim, 65, ffn_in.data());
-    if (st != StatusCode::kOk) return st;
+    if ((st = rmsnorm_q16(x.data(), lw.rms_ffn.data(), dim, 65, ffn_in.data())) != StatusCode::kOk) return st;
     if (backend == BackendKind::kNeon || backend == BackendKind::kMultiThread) {
       std::vector<int8_t> xi(dim, 0), hi(hidden, 0);
       std::vector<int64_t> ga(hidden, 0), ua(hidden, 0), da(dim, 0);
@@ -196,24 +193,20 @@ StatusCode TernaryTransformer::forward_token(
       st = fused_swiglu_ternary(lw.w_gate_t16.data(), lw.w_gate_t16.size(),
                                 lw.w_up_t16.data(), lw.w_up_t16.size(),
                                 lw.w_down_t16.data(), lw.w_down_t16.size(),
-                                dim, hidden, ffn_in.data(), ffn_out.data(),
-                                tp, arena_in_, arena_hid_, xi.data(), hi.data(),
+                                dim, hidden, ffn_in.data(), ffn_out.data(), tp,
+                                arena_in_, arena_hid_, xi.data(), hi.data(),
                                 ga.data(), ua.data(), mid.data(), da.data());
       if (st != StatusCode::kOk) return st;
     } else {
       std::vector<int32_t> g, u, mid(hidden, 0);
       if ((st = proj_q16(lw.w_gate, lw.w_gate_t16, hidden, dim, ffn_in, g)) != StatusCode::kOk ||
-          (st = proj_q16(lw.w_up, lw.w_up_t16, hidden, dim, ffn_in, u)) != StatusCode::kOk) {
-        return st;
-      }
-      for (std::size_t i = 0; i < hidden; ++i) {
+          (st = proj_q16(lw.w_up, lw.w_up_t16, hidden, dim, ffn_in, u)) != StatusCode::kOk) return st;
+      for (std::size_t i = 0; i < hidden; ++i)
         mid[i] = clamp_i32((static_cast<int64_t>(silu_q16(g[i])) * u[i]) >> kQ16Shift);
-      }
       if ((st = proj_q16(lw.w_down, lw.w_down_t16, dim, hidden, mid, ffn_out)) != StatusCode::kOk) return st;
     }
-    for (std::size_t i = 0; i < dim; ++i) {
+    for (std::size_t i = 0; i < dim; ++i)
       x[i] = clamp_i32(static_cast<int64_t>(x[i]) + (static_cast<int64_t>(ffn_out[i]) >> res_shift));
-    }
     if (trace) trace->layer_outputs.push_back(x);
   }
 
