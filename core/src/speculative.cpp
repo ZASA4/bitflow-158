@@ -1,6 +1,7 @@
 #include "bitflow/speculative.hpp"
 
 #include <algorithm>
+#include <vector>
 
 namespace bitflow {
 
@@ -30,62 +31,74 @@ StatusCode speculative_generate(const TernaryTransformer& model,
   local_stats.baseline_forwards = prompt.size() + max_new_tokens - 1;
   out_tokens.clear();
   Xoshiro256 rng(0);
-  std::vector<int32_t> logits;
+  std::vector<int32_t> batch_logits;
   std::vector<int32_t> draft_logits;
 
-  // Prefill both target and draft caches on prompt.
-  for (std::size_t i = 0; i < prompt.size(); ++i) {
-    StatusCode st = model.forward_token(
-        prompt[i], static_cast<uint32_t>(i), 1, target_kv, backend,
-        cfg.n_layers, logits);
-    if (st != StatusCode::kOk) return st;
-    ++local_stats.target_forwards;
-    st = model.forward_token(prompt[i], static_cast<uint32_t>(i), 2, draft_kv,
-                             backend, use_draft, draft_logits);
-    if (st != StatusCode::kOk) return st;
+  // Batched prefill reads every target weight matrix ONCE for the whole prompt!
+  StatusCode st = model.forward_batch(
+      prompt.data(), prompt.size(), 0, 1, target_kv, backend, cfg.n_layers,
+      batch_logits);
+  if (st != StatusCode::kOk) return st;
+  ++local_stats.target_forwards;
+  st = model.forward_batch(prompt.data(), prompt.size(), 0, 2, draft_kv,
+                           backend, use_draft, draft_logits);
+  if (st != StatusCode::kOk) return st;
+
+  if (max_new_tokens > 0) {
+    const std::size_t last_off = (prompt.size() - 1) * cfg.vocab_size;
+    std::vector<int32_t> first_logits(
+        batch_logits.begin() + static_cast<std::ptrdiff_t>(last_off),
+        batch_logits.end());
+    out_tokens.push_back(TernaryTransformer::select_token(first_logits, true, rng));
   }
 
-  // First token is directly emitted from exact target prefill logits.
-  if (max_new_tokens > 0) {
-    out_tokens.push_back(TernaryTransformer::select_token(logits, true, rng));
-  }
+  std::vector<uint32_t> proposed;
+  std::vector<uint32_t> verify_inputs;
+  std::vector<int32_t> single_logits(cfg.vocab_size);
 
   while (out_tokens.size() < max_new_tokens) {
     const std::size_t remaining = max_new_tokens - out_tokens.size();
     const std::size_t k = std::min(gamma, remaining);
     const std::size_t base_pos = prompt.size() + out_tokens.size() - 1;
 
-    // 1) Propose up to k draft tokens using early-exit layers.
-    std::vector<uint32_t> proposed;
-    proposed.reserve(k);
+    // 1) Draft k tokens using lightweight early-exit layers.
+    proposed.clear();
+    verify_inputs.clear();
     uint32_t cur_tok = out_tokens.back();
     const std::size_t draft_base_len = draft_kv.seq_length(2);
     for (std::size_t i = 0; i < k; ++i) {
-      const StatusCode st = model.forward_token(
-          cur_tok, static_cast<uint32_t>(base_pos + i), 2, draft_kv, backend,
-          use_draft, draft_logits);
+      verify_inputs.push_back(cur_tok);
+      // Forward draft token at exact position using append_kv_at semantics
+      // via isolated single-token step against draft_kv.
+      std::vector<uint32_t> one = {cur_tok};
+      st = model.forward_batch(one.data(), 1,
+                               static_cast<uint32_t>(base_pos + i), 2,
+                               draft_kv, backend, use_draft, draft_logits);
       if (st != StatusCode::kOk) return st;
       cur_tok = TernaryTransformer::select_token(draft_logits, true, rng);
       proposed.push_back(cur_tok);
     }
     local_stats.draft_tokens_proposed += proposed.size();
 
-    // 2) Verify draft tokens against exact full-layer target logits.
+    // 2) Verify ALL k draft tokens in ONE single Batched GEMM target pass!
+    st = model.forward_batch(verify_inputs.data(), verify_inputs.size(),
+                             static_cast<uint32_t>(base_pos), 1, target_kv,
+                             backend, cfg.n_layers, batch_logits);
+    if (st != StatusCode::kOk) return st;
+    ++local_stats.target_forwards;
+
     std::size_t accepted = 0;
-    uint32_t verify_in = out_tokens.back();
     uint32_t corrected_tok = 0;
     bool mismatch = false;
     for (std::size_t i = 0; i < proposed.size(); ++i) {
-      const StatusCode st = model.forward_token(
-          verify_in, static_cast<uint32_t>(base_pos + i), 1, target_kv, backend,
-          cfg.n_layers, logits);
-      if (st != StatusCode::kOk) return st;
-      ++local_stats.target_forwards;
+      const std::size_t off = i * cfg.vocab_size;
+      std::copy(batch_logits.begin() + static_cast<std::ptrdiff_t>(off),
+                batch_logits.begin() + static_cast<std::ptrdiff_t>(off + cfg.vocab_size),
+                single_logits.begin());
       const uint32_t target_tok =
-          TernaryTransformer::select_token(logits, true, rng);
+          TernaryTransformer::select_token(single_logits, true, rng);
       if (target_tok == proposed[i]) {
         out_tokens.push_back(target_tok);
-        verify_in = target_tok;
         ++accepted;
       } else {
         corrected_tok = target_tok;
@@ -96,14 +109,10 @@ StatusCode speculative_generate(const TernaryTransformer& model,
     local_stats.draft_tokens_accepted += accepted;
 
     if (mismatch) {
-      // Exact target correction emitted; roll back draft KV to match target.
+      // Re-sync draft cache with the verified target prefix after mismatch.
       out_tokens.push_back(corrected_tok);
+      target_kv.truncate_sequence(1, base_pos + accepted + 1);
       draft_kv.truncate_sequence(2, draft_base_len + accepted);
-      // Re-sync draft cache on the accepted prefix + correction? Keep draft
-      // cache exact by truncating to draft_base_len and replaying only mismatch
-      // boundary if needed. Here target_kv already consumed base_pos+accepted,
-      // so draft_kv stays at draft_base_len + accepted (one step behind
-      // out_tokens.back(), ready to advance next loop).
     }
   }
 
