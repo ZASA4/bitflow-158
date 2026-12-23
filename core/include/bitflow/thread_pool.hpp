@@ -1,12 +1,11 @@
 #pragma once
 
 #include "bitflow/status.hpp"
+#include "bitflow/tmac_lut.hpp"
 
 #include <atomic>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -15,8 +14,8 @@
 
 namespace bitflow {
 
-// Deterministic C++20 work-stealing thread pool with static row partitioning
-// for GEMV/GEMM so accumulation order is invariant across thread counts.
+// Zero-allocation persistent thread pool synchronized via cache-line padded
+// C++20 atomic epoch barriers (spin-before-wait) for maximum GEMV/GEMM scaling.
 class ThreadPool {
  public:
   explicit ThreadPool(std::size_t num_threads = 0);
@@ -27,41 +26,57 @@ class ThreadPool {
 
   std::size_t num_threads() const noexcept { return worker_count_; }
 
-  // Dispatches [0, total_rows) across deterministic static partitions.
+  // Dispatches [0, total_items) across deterministic static partitions with
+  // zero heap allocations per call.
   void parallel_for_rows(
-      std::size_t total_rows,
-      const std::function<void(std::size_t row_begin, std::size_t row_end)>& fn);
+      std::size_t total_items,
+      const std::function<void(std::size_t begin, std::size_t end)>& fn);
 
-  // Submits an arbitrary task into worker queues for concurrent work-stealing.
+  // Submits an arbitrary task and waits cleanly (TSan verified).
   void submit(std::function<void()> task);
   void wait_all();
 
-  // Parallel deterministic ternary GEMV matching gemv_scalar bit-for-bit.
+  // Legacy row-major ternary GEMV.
   StatusCode gemv_parallel(const uint8_t* w_packed, std::size_t w_len,
                            std::size_t rows, std::size_t cols, const int8_t* x,
                            std::size_t x_len, int64_t* y,
                            std::size_t y_len);
 
+  // High-throughput TILE16 NEON LUT parallel GEMV across disjoint 16-row tiles.
+  StatusCode gemv_tile16_parallel(const uint8_t* tile16, std::size_t tile_len,
+                                  std::size_t rows, std::size_t cols,
+                                  const LutArena& arena, int64_t* y,
+                                  std::size_t y_len);
+
+  StatusCode gemv_tile16_parallel_x(const uint8_t* tile16,
+                                    std::size_t tile_len, std::size_t rows,
+                                    std::size_t cols, const int8_t* x,
+                                    std::size_t x_len, int64_t* y,
+                                    std::size_t y_len);
+
  private:
-  struct WorkerQueue {
-    std::mutex mu;
-    std::deque<std::function<void()>> tasks;
+  struct alignas(64) WorkerSlot {
+    std::atomic<uint64_t> done_epoch{0};
+    char pad[56];
   };
 
-  void worker_loop(std::size_t worker_id);
-  bool pop_task(std::size_t worker_id, std::function<void()>& out);
+  using PartitionFn = void (*)(void* ctx, std::size_t tid, std::size_t nthreads);
+  void run_barrier(PartitionFn fn, void* ctx);
+  void worker_loop(std::size_t tid);
 
   std::size_t worker_count_;
-  std::vector<std::unique_ptr<WorkerQueue>> queues_;
+  std::vector<std::unique_ptr<WorkerSlot>> slots_;
   std::vector<std::thread> workers_;
 
-  std::mutex wake_mu_;
-  std::condition_variable wake_cv_;
-  std::mutex done_mu_;
-  std::condition_variable done_cv_;
-  std::atomic<bool> stop_{false};
-  std::atomic<std::size_t> pending_{0};
-  std::atomic<std::size_t> next_queue_{0};
+  alignas(64) std::atomic<uint64_t> work_epoch_{0};
+  alignas(64) std::atomic<bool> stop_{false};
+  PartitionFn current_fn_ = nullptr;
+  void* current_ctx_ = nullptr;
+
+  // Auxiliary mutex solely for ad-hoc submit()/wait_all() API compatibility.
+  std::mutex submit_mu_;
+  std::vector<std::function<void()>> submitted_;
+  std::mutex dispatch_mu_;
 };
 
 }  // namespace bitflow
