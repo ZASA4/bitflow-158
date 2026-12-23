@@ -20,9 +20,6 @@ typedef struct bf158_model_cfg {
   uint32_t max_seq_len;
 } bf158_model_cfg_t;
 
-/* Status codes match bitflow::StatusCode. */
-/* 0 = ok, non-zero = specific error code. */
-
 int32_t bf158_create_synth_model(const bf158_model_cfg_t* cfg, uint64_t seed,
                                  bf158_handle_t** out_handle);
 
@@ -53,6 +50,20 @@ int32_t bf158_hw_caps_json(bf158_handle_t* handle, char* out_json,
 
 int32_t bf158_model_hash_hex(bf158_handle_t* handle, char* out_hex,
                              size_t out_cap);
+
+/* Phase 2 UTF-8 byte-level BPE tokenizer & text generation with telemetry. */
+int32_t bf158_encode_text(const char* utf8_text, uint32_t* out_tokens,
+                          size_t out_cap, size_t* out_len);
+
+int32_t bf158_decode_tokens(const uint32_t* tokens, size_t tokens_len,
+                            char* out_utf8, size_t out_cap, size_t* out_len);
+
+int32_t bf158_generate_text(bf158_handle_t* handle, const char* prompt_utf8,
+                            size_t max_new_tokens, uint32_t backend,
+                            int32_t use_speculative, uint64_t seed,
+                            uint32_t* out_tokens, size_t out_tokens_cap,
+                            size_t* out_tokens_len, double* out_tok_per_sec,
+                            char* receipt_json_out, size_t receipt_json_cap);
 
 #ifdef __cplusplus
 }

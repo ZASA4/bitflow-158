@@ -38,6 +38,17 @@ class TestBindingAndCli(unittest.TestCase):
             eng.ttt_rollback()
             self.assertEqual(eng.model_hash(), h0)
 
+    def test_utf8_tokenizer_and_text_generate(self) -> None:
+        cfg = ModelConfig(vocab_size=32, dim=16, hidden_dim=32, n_layers=2)
+        with BitFlowEngine(config=cfg, seed=0x7347) as eng:
+            for sample in ("Hello BitFlow-158!", "مرحبا بالذكاء الاصطناعي"):
+                ids = eng.encode_text(sample)
+                self.assertEqual(eng.decode_tokens(ids), sample)
+            toks, tok_s, rec = eng.generate_text("Hello مرحبا", max_new_tokens=4)
+            self.assertEqual(len(toks), 4)
+            self.assertGreater(tok_s, 0.0)
+            self.assertTrue(eng.verify_receipt(rec))
+
     def test_cli_caps_generate_ttt_verify(self) -> None:
         buf = io.StringIO()
         with redirect_stdout(buf):

@@ -93,18 +93,25 @@ def _make_handler(state: ServerState) -> type[BaseHTTPRequestHandler]:
                         ) or "hello"
                     with state.lock:
                         vocab = state.engine.config.vocab_size
-                        prompt = (
-                            [int(t) % vocab for t in prompt_raw]
-                            if isinstance(prompt_raw, list)
-                            else _text_to_tokens(str(prompt_raw), vocab)
-                        )
-                        tokens, receipt = state.engine.generate(
-                            prompt=prompt,
-                            max_new_tokens=max_tokens,
-                            backend=backend,
-                            seed=seed,
-                            greedy=greedy,
-                        )
+                        use_spec = bool(req.get("speculative", False))
+                        tok_s = 0.0
+                        if isinstance(prompt_raw, list):
+                            prompt = [int(t) % vocab for t in prompt_raw]
+                            tokens, receipt = state.engine.generate(
+                                prompt=prompt,
+                                max_new_tokens=max_tokens,
+                                backend=backend,
+                                seed=seed,
+                                greedy=greedy,
+                            )
+                        else:
+                            tokens, tok_s, receipt = state.engine.generate_text(
+                                prompt_text=str(prompt_raw),
+                                max_new_tokens=max_tokens,
+                                backend=backend,
+                                use_speculative=use_spec,
+                                seed=seed,
+                            )
                     token_str = " ".join(str(t) for t in tokens)
                     if self.path == "/v1/completions":
                         self._send_json(
@@ -113,6 +120,7 @@ def _make_handler(state: ServerState) -> type[BaseHTTPRequestHandler]:
                                 "id": f"bf158-{receipt['merkle_root'][:12]}",
                                 "object": "text_completion",
                                 "backend": bname,
+                                "tokens_per_sec": round(tok_s, 2),
                                 "choices": [{"index": 0, "text": token_str, "tokens": tokens}],
                                 "merkle_receipt": receipt,
                             },
@@ -124,6 +132,7 @@ def _make_handler(state: ServerState) -> type[BaseHTTPRequestHandler]:
                                 "id": f"bf158-chat-{receipt['merkle_root'][:12]}",
                                 "object": "chat.completion",
                                 "backend": bname,
+                                "tokens_per_sec": round(tok_s, 2),
                                 "choices": [
                                     {
                                         "index": 0,

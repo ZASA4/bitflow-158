@@ -39,6 +39,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_gen = sub.add_parser("generate", help="Run deterministic generation")
     p_gen.add_argument("--prompt", default="1,2,3", help="Comma-separated token IDs")
+    p_gen.add_argument("--text", default=None, help="UTF-8 prompt text (uses BPE tokenizer)")
+    p_gen.add_argument("--speculative", action="store_true", help="Enable batched speculative decode")
     p_gen.add_argument("--max-tokens", type=int, default=8)
     p_gen.add_argument(
         "--backend", choices=sorted(_BACKEND_MAP.keys()), default="neon"
@@ -82,26 +84,48 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "generate":
-        prompt = _parse_tokens(args.prompt)
         with BitFlowEngine(model_path=args.model) as eng:
-            tokens, receipt = eng.generate(
-                prompt=prompt,
-                max_new_tokens=args.max_tokens,
-                backend=_BACKEND_MAP[args.backend],
-                seed=args.seed,
-                greedy=True,
-            )
-            print(
-                json.dumps(
-                    {
-                        "tokens": tokens,
-                        "backend": args.backend,
-                        "receipt": receipt,
-                        "verified": eng.verify_receipt(receipt),
-                    },
-                    indent=2,
+            if args.text is not None:
+                tokens, tok_s, receipt = eng.generate_text(
+                    prompt_text=args.text,
+                    max_new_tokens=args.max_tokens,
+                    backend=_BACKEND_MAP[args.backend],
+                    use_speculative=args.speculative,
+                    seed=args.seed,
                 )
-            )
+                print(
+                    json.dumps(
+                        {
+                            "tokens": tokens,
+                            "tokens_per_sec": round(tok_s, 2),
+                            "backend": args.backend,
+                            "speculative": args.speculative,
+                            "receipt": receipt,
+                            "verified": eng.verify_receipt(receipt),
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                prompt = _parse_tokens(args.prompt)
+                tokens, receipt = eng.generate(
+                    prompt=prompt,
+                    max_new_tokens=args.max_tokens,
+                    backend=_BACKEND_MAP[args.backend],
+                    seed=args.seed,
+                    greedy=True,
+                )
+                print(
+                    json.dumps(
+                        {
+                            "tokens": tokens,
+                            "backend": args.backend,
+                            "receipt": receipt,
+                            "verified": eng.verify_receipt(receipt),
+                        },
+                        indent=2,
+                    )
+                )
         return 0
 
     if args.command == "ttt":

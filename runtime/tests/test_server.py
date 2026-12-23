@@ -61,10 +61,14 @@ class TestHttpServer(unittest.TestCase):
 
         code, chat = self._post(
             "/v1/chat/completions",
-            {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4},
+            {"messages": [{"role": "user", "content": "Hello مرحبا BitFlow-158"}], "max_tokens": 4},
         )
         self.assertEqual(code, 200)
         self.assertEqual(chat["choices"][0]["message"]["role"], "assistant")
+        self.assertTrue(chat["tokens_per_sec"] > 0.0)
+        code, ver_chat = self._post("/v1/verify", {"merkle_receipt": chat["merkle_receipt"]})
+        self.assertEqual(code, 200)
+        self.assertTrue(ver_chat["verified"])
 
         code, ver_ok = self._post("/v1/verify", {"merkle_receipt": receipt})
         self.assertEqual(code, 200)
