@@ -102,12 +102,15 @@ with open("benchmarks/latest.json", "r", encoding="utf-8") as f:
     d = json.load(f)
 required = [
     "shannon_efficiency_pct", "bits_per_weight",
-    "scalar_gemv_gbs", "mt_gemv_gbs", "neon_gemv_gbs", "metal_gemv_gbs",
+    "scalar_gemv_gbs", "neon_gemv_gbs", "mt_gemv_gbs", "metal_gemv_gbs",
+    "neon_vs_scalar_speedup_x", "mt_vs_scalar_speedup_x", "metal_vs_scalar_speedup_x",
+    "batched_gemm_b8_effective_gbs",
     "cross_backend_hamming_diff", "bit_exact_verified",
     "mmap_cold_load_us", "kv_fork_zero_copy_bytes",
-    "ttt_step_us", "ttt_1k_steps_bounded", "ttt_rollback_exact",
+    "ttt_step_us", "ttt_5k_steps_bounded", "ttt_rollback_exact",
     "merkle_verify_us", "merkle_tamper_detection_rate",
     "speculative_speedup_x", "speculative_exact_match",
+    "autoregressive_tok_s", "speculative_tok_s",
     "hw_arch", "neon_enabled", "metal_available", "metal_device", "cpu_threads",
 ]
 missing = [k for k in required if k not in d]
@@ -115,10 +118,16 @@ assert not missing, f"Missing keys: {missing}"
 assert d["cross_backend_hamming_diff"] == 0, d["cross_backend_hamming_diff"]
 assert d["bit_exact_verified"] is True
 assert d["kv_fork_zero_copy_bytes"] == 0
-assert d["ttt_1k_steps_bounded"] is True
+assert d["ttt_5k_steps_bounded"] is True
 assert d["ttt_rollback_exact"] is True
 assert d["merkle_tamper_detection_rate"] == 1.0
 assert d["speculative_exact_match"] is True
+assert d["speculative_speedup_x"] >= 1.5, d["speculative_speedup_x"]
+if d["hw_arch"] == "arm64":
+    assert d["neon_vs_scalar_speedup_x"] >= 5.0, d["neon_vs_scalar_speedup_x"]
+    assert d["mt_vs_scalar_speedup_x"] >= 15.0, d["mt_vs_scalar_speedup_x"]
+if d["metal_available"] is True:
+    assert d["metal_vs_scalar_speedup_x"] >= 15.0, d["metal_vs_scalar_speedup_x"]
 print("G8 JSON invariants verified")
 ' >> "$LOG" 2>&1; then
     echo "G8 FAIL (JSON invariant check):"

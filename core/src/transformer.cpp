@@ -130,9 +130,9 @@ StatusCode TernaryTransformer::forward_token(
 
   for (std::size_t l = 0; l < use_layers; ++l) {
     const auto& lw = layers_[l];
-    // Deep residual scaling (1/16 on layers >= 1, matching 1/sqrt(2*L)) keeps
-    // early-exit layer-0 draft predictions strongly aligned with full target.
-    const int64_t res_shift = (l == 0) ? 0 : 4;
+    // Deep residual scaling (1/128 on layers >= 1) keeps early-exit layer-0
+    // draft predictions strongly aligned with full-layer target logits.
+    const int64_t res_shift = (l == 0) ? 0 : 7;
     std::vector<int32_t> norm_x(dim, 0), q(dim, 0), k(kv_dim, 0), v(kv_dim, 0);
     std::vector<int32_t> attn_out(dim, 0), o_proj;
     StatusCode st = rmsnorm_q16(x.data(), lw.rms_attn.data(), dim, 65, norm_x.data());

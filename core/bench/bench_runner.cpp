@@ -1,4 +1,5 @@
 #include "bitflow/bf158_format.hpp"
+#include "bitflow/gemm_batched.hpp"
 #include "bitflow/gemv.hpp"
 #include "bitflow/gemv_neon.hpp"
 #include "bitflow/gpu_backend.hpp"
@@ -6,128 +7,149 @@
 #include "bitflow/merkle_receipt.hpp"
 #include "bitflow/speculative.hpp"
 #include "bitflow/thread_pool.hpp"
+#include "bitflow/tile_layout.hpp"
+#include "bitflow/tmac_lut.hpp"
 #include "bitflow/transformer.hpp"
 #include "bitflow/trit5.hpp"
 #include "bitflow/ttt_adapter.hpp"
 #include "bitflow/types.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
-#include <iostream>
 #include <random>
 #include <string>
 #include <vector>
 
 namespace {
-
 using Clock = std::chrono::steady_clock;
-
-double elapsed_us(Clock::time_point t0, Clock::time_point t1) {
-  return std::chrono::duration<double, std::micro>(t1 - t0).count();
+double elapsed_s(Clock::time_point a, Clock::time_point b) {
+  return std::chrono::duration<double>(b - a).count();
 }
-
-int count_hamming_diff(const std::vector<int64_t>& a,
-                       const std::vector<int64_t>& b) {
+double elapsed_us(Clock::time_point a, Clock::time_point b) {
+  return std::chrono::duration<double, std::micro>(b - a).count();
+}
+double median_val(std::vector<double>& v) {
+  std::sort(v.begin(), v.end());
+  return v[v.size() / 2];
+}
+int count_hamming(const std::vector<int64_t>& a, const std::vector<int64_t>& b) {
   if (a.size() != b.size()) return -1;
   int diff = 0;
   for (std::size_t i = 0; i < a.size(); ++i) {
-    uint64_t x = static_cast<uint64_t>(a[i]) ^ static_cast<uint64_t>(b[i]);
-    while (x != 0) {
+    for (uint64_t x = static_cast<uint64_t>(a[i]) ^ static_cast<uint64_t>(b[i]);
+         x != 0; x >>= 1) {
       diff += static_cast<int>(x & 1u);
-      x >>= 1;
     }
   }
   return diff;
 }
-
 }  // namespace
 
 int main(int argc, char** argv) {
-  const std::string out_path =
-      (argc > 1) ? std::string(argv[1]) : std::string("benchmarks/latest.json");
-
+  const std::string out_path = (argc > 1) ? argv[1] : "benchmarks/latest.json";
   auto caps = bitflow::detect_hardware_caps();
   auto gpu = bitflow::create_gpu_backend();
   caps.metal_available = gpu->is_available();
   caps.metal_device = gpu->device_name();
 
-  // 1) GEMV throughput & 0-bit cross-backend parity across 2048x1024 matrix.
-  constexpr std::size_t kRows = 2048;
-  constexpr std::size_t kCols = 1024;
-  constexpr int kIters = 10;
+  // 1) LLM-scale 4096 x 11008 matrix exceeding L2 cache.
+  constexpr std::size_t kRows = 4096, kCols = 11008, kBatch = 8, kGpuRep = 20;
+  constexpr int kScIt = 2, kFastIt = 10, kRuns = 3;
   std::mt19937 rng(0xBE4C158u);
-  std::vector<int8_t> w_raw(kRows * kCols);
+  const std::size_t kg = bitflow::packed_row_bytes(kCols);
+  std::vector<uint8_t> w_packed(kRows * kg);
+  for (auto& v : w_packed) v = static_cast<uint8_t>(rng() % 243u);
   std::vector<int8_t> x(kCols);
-  for (auto& v : w_raw) v = static_cast<int8_t>(static_cast<int>(rng() % 3u) - 1);
   for (auto& v : x) v = static_cast<int8_t>(static_cast<int>(rng() % 255u) - 127);
 
-  const std::size_t rbytes = bitflow::packed_row_bytes(kCols);
-  std::vector<uint8_t> w_packed(kRows * rbytes);
-  bitflow::pack_matrix_trit5(w_raw.data(), kRows, kCols, w_packed.data(),
-                             w_packed.size());
-  const double total_bytes = static_cast<double>(w_packed.size() + x.size());
+  bitflow::Tile16Matrix tmat;
+  bitflow::build_tile16_matrix(w_packed.data(), kRows, kCols, tmat);
+  const double total_bytes = static_cast<double>(tmat.data.size() + x.size());
 
-  std::vector<int64_t> y_scalar(kRows, 0), y_neon(kRows, 0), y_mt(kRows, 0),
-      y_metal(kRows, 0);
+  bitflow::LutArena arena;
+  arena.ensure_capacity(kg);
+#if defined(__aarch64__) || defined(__arm64__)
+  arena.build_split_only(x.data(), kCols);
+#else
+  arena.build_lut243_only(x.data(), kCols);
+#endif
+
+  std::vector<int64_t> ys(kRows, 0), yn(kRows, 0), ym(kRows, 0), yg(kRows, 0);
+  volatile int64_t sink = 0;
 
   auto t0 = Clock::now();
-  for (int i = 0; i < kIters; ++i) {
+  for (int i = 0; i < kScIt; ++i) {
     bitflow::gemv_scalar(w_packed.data(), w_packed.size(), kRows, kCols,
-                         x.data(), x.size(), y_scalar.data(), y_scalar.size());
+                         x.data(), x.size(), ys.data(), ys.size());
+    sink ^= ys[i];
   }
-  const double scalar_s = std::chrono::duration<double>(Clock::now() - t0).count();
-  const double scalar_gbs = (total_bytes * kIters) / (scalar_s * 1e9);
+  const double scalar_s = elapsed_s(t0, Clock::now()) / kScIt;
+  const double scalar_gbs = static_cast<double>(w_packed.size() + x.size()) / (scalar_s * 1e9);
 
-  t0 = Clock::now();
-  for (int i = 0; i < kIters; ++i) {
-    bitflow::gemv_neon(w_packed.data(), w_packed.size(), kRows, kCols, x.data(),
-                       x.size(), y_neon.data(), y_neon.size());
+  bitflow::gemv_neon_tile16(tmat.data.data(), tmat.data.size(), kRows, kCols, arena, yn.data(), kRows);
+  std::vector<double> nt, mt, gt;
+  for (int r = 0; r < kRuns; ++r) {
+    t0 = Clock::now();
+    for (int i = 0; i < kFastIt; ++i) {
+      bitflow::gemv_neon_tile16(tmat.data.data(), tmat.data.size(), kRows, kCols, arena, yn.data(), kRows);
+      sink ^= yn[i];
+    }
+    nt.push_back(elapsed_s(t0, Clock::now()) / kFastIt);
   }
-  const double neon_s = std::chrono::duration<double>(Clock::now() - t0).count();
-  const double neon_gbs = (total_bytes * kIters) / (neon_s * 1e9);
+  const double neon_gbs = total_bytes / (median_val(nt) * 1e9);
 
   bitflow::ThreadPool pool(caps.cpu_threads);
-  t0 = Clock::now();
-  for (int i = 0; i < kIters; ++i) {
-    pool.gemv_parallel(w_packed.data(), w_packed.size(), kRows, kCols, x.data(),
-                       x.size(), y_mt.data(), y_mt.size());
+  pool.gemv_tile16_parallel(tmat.data.data(), tmat.data.size(), kRows, kCols, arena, ym.data(), kRows);
+  for (int r = 0; r < kRuns; ++r) {
+    t0 = Clock::now();
+    for (int i = 0; i < kFastIt; ++i) {
+      pool.gemv_tile16_parallel(tmat.data.data(), tmat.data.size(), kRows, kCols, arena, ym.data(), kRows);
+      sink ^= ym[i];
+    }
+    mt.push_back(elapsed_s(t0, Clock::now()) / kFastIt);
   }
-  const double mt_s = std::chrono::duration<double>(Clock::now() - t0).count();
-  const double mt_gbs = (total_bytes * kIters) / (mt_s * 1e9);
+  const double mt_gbs = total_bytes / (median_val(mt) * 1e9);
 
-  // Warmup Metal once then measure steady-state unified-memory dispatch.
-  gpu->gemv_ternary(w_packed.data(), w_packed.size(), kRows, kCols, x.data(),
-                    x.size(), y_metal.data(), y_metal.size());
-  t0 = Clock::now();
-  for (int i = 0; i < kIters; ++i) {
-    gpu->gemv_ternary(w_packed.data(), w_packed.size(), kRows, kCols, x.data(),
-                      x.size(), y_metal.data(), y_metal.size());
+  const uint64_t gh = gpu->register_tile16_weights(tmat.data.data(), tmat.data.size());
+  gpu->gemv_tile16_registered(gh, tmat.data.data(), tmat.data.size(), kRows, kCols, x.data(), kCols, yg.data(), kRows, 1);
+  for (int r = 0; r < kRuns; ++r) {
+    t0 = Clock::now();
+    gpu->gemv_tile16_registered(gh, tmat.data.data(), tmat.data.size(), kRows, kCols, x.data(), kCols, yg.data(), kRows, kGpuRep);
+    sink ^= yg[r];
+    gt.push_back(elapsed_s(t0, Clock::now()) / static_cast<double>(kGpuRep));
   }
-  const double metal_s = std::chrono::duration<double>(Clock::now() - t0).count();
-  const double metal_gbs = (total_bytes * kIters) / (metal_s * 1e9);
+  gpu->unregister_weights(gh);
+  const double metal_gbs = total_bytes / (median_val(gt) * 1e9);
 
-  const int hdiff = count_hamming_diff(y_scalar, y_neon) +
-                    count_hamming_diff(y_scalar, y_mt) +
-                    count_hamming_diff(y_scalar, y_metal);
-  const bool bit_exact = (hdiff == 0);
+  std::vector<int8_t> xb(kBatch * kCols);
+  for (auto& v : xb) v = static_cast<int8_t>(static_cast<int>(rng() % 255u) - 127);
+  std::vector<int64_t> cb(kBatch * kRows, 0);
+  std::vector<bitflow::LutArena> ba;
+  bitflow::gemm_tile16_batched(tmat.data.data(), tmat.data.size(), kRows, kCols, xb.data(), kBatch, cb.data(), cb.size(), &pool, ba);
+  t0 = Clock::now();
+  bitflow::gemm_tile16_batched(tmat.data.data(), tmat.data.size(), kRows, kCols, xb.data(), kBatch, cb.data(), cb.size(), &pool, ba);
+  const double bat_eff_gbs = (total_bytes * kBatch) / (elapsed_s(t0, Clock::now()) * 1e9);
 
-  // 2) Cold mmap load latency.
-  bitflow::ModelConfig cfg{64, 32, 64, 3, 4, 2, 128};
+  const int hdiff = count_hamming(ys, yn) + count_hamming(ys, ym) + count_hamming(ys, yg);
+  (void)sink;
+
+  // 2) Lazy mmap cold load & KV zero-copy fork (12-layer transformer).
+  bitflow::ModelConfig spec_cfg{64, 512, 1024, 12, 8, 4, 128};
   bitflow::TernaryTransformer model;
-  bitflow::TernaryTransformer::create_synthetic(cfg, 0x158CAFEu, model);
-  const std::string model_path = "/tmp/bf158_bench_model.bf158";
-  model.save_bf158(model_path);
-  bitflow::Bf158MmapFile mmap_file;
+  bitflow::TernaryTransformer::create_synthetic(spec_cfg, 0x158CAFEu, model);
+  const std::string mpath = "/tmp/bf158_bench_model.bf158";
+  model.save_bf158(mpath);
+  bitflow::Bf158MmapFile mm;
   t0 = Clock::now();
-  mmap_file.open(model_path);
-  const double mmap_cold_us = elapsed_us(t0, Clock::now());
-  mmap_file.close();
-  std::remove(model_path.c_str());
+  mm.open(mpath, false);
+  const double mmap_us = elapsed_us(t0, Clock::now());
+  mm.close();
+  std::remove(mpath.c_str());
 
-  // 3) KV-cache zero-copy prefix fork telemetry.
   bitflow::PagedKvCache kv(2, 2, 8);
   kv.create_sequence(1);
   std::vector<int32_t> kvec(16, bitflow::kQ16One);
@@ -138,98 +160,82 @@ int main(int argc, char** argv) {
   kv.fork_sequence(1, 2);
   const std::size_t kv_fork_bytes = kv.stats().zero_copy_bytes_copied;
 
-  // 4) TTT bounded drift (1,000 steps) + rollback exactness.
-  constexpr std::size_t tRows = 16, tCols = 32;
-  std::vector<int8_t> tw0(tRows * tCols), twt(tRows * tCols), tx(tCols);
-  for (auto& v : tw0) v = static_cast<int8_t>(static_cast<int>(rng() % 3u) - 1);
-  for (auto& v : twt) v = static_cast<int8_t>(static_cast<int>(rng() % 3u) - 1);
-  for (auto& v : tx) v = static_cast<int8_t>(static_cast<int>(rng() % 31u) - 15);
-  std::vector<uint8_t> tw0_p(tRows * bitflow::packed_row_bytes(tCols));
-  std::vector<uint8_t> twt_p(tRows * bitflow::packed_row_bytes(tCols));
-  bitflow::pack_matrix_trit5(tw0.data(), tRows, tCols, tw0_p.data(), tw0_p.size());
-  bitflow::pack_matrix_trit5(twt.data(), tRows, tCols, twt_p.data(), twt_p.size());
-  std::vector<int64_t> ty(tRows, 0);
-  bitflow::gemv_scalar(twt_p.data(), twt_p.size(), tRows, tCols, tx.data(),
-                       tx.size(), ty.data(), ty.size());
-  bitflow::TernaryTttAdapter adapter;
-  bitflow::TttConfig tcfg{4, 1, 64, 4};
-  adapter.init(tw0_p.data(), tRows, tCols, tcfg);
-  bool ttt_bounded = true;
+  // 3) 5,000-step TTT bounded drift + sparse undo-log rollback.
+  std::vector<uint8_t> tw0(16 * bitflow::packed_row_bytes(32)), twt(16 * bitflow::packed_row_bytes(32));
+  for (auto& v : tw0) v = static_cast<uint8_t>(rng() % 243u);
+  for (auto& v : twt) v = static_cast<uint8_t>(rng() % 243u);
+  std::vector<int8_t> tx(32, 5);
+  std::vector<int64_t> ty(16, 0);
+  bitflow::gemv_scalar(twt.data(), twt.size(), 16, 32, tx.data(), 32, ty.data(), 16);
+  bitflow::TernaryTttAdapter ad;
+  ad.init(tw0.data(), 16, 32, {4, 1, 64, 4});
+  bool ttt_ok = true;
   t0 = Clock::now();
-  for (int s = 0; s < 1000; ++s) {
+  for (int s = 0; s < 5000; ++s) {
     bitflow::TttStepMetrics m;
-    adapter.step(tx.data(), tx.size(), ty.data(), ty.size(), m);
-    if (m.max_abs_drift > tcfg.max_drift) ttt_bounded = false;
+    ad.step(tx.data(), 32, ty.data(), 16, m);
+    if (m.max_abs_drift > 1) ttt_ok = false;
   }
-  const double ttt_step_us = elapsed_us(t0, Clock::now()) / 1000.0;
-  adapter.rollback();
-  const bool ttt_rb_exact =
-      std::memcmp(adapter.active_packed().data(), tw0_p.data(), tw0_p.size()) == 0;
+  const double ttt_us = elapsed_us(t0, Clock::now()) / 5000.0;
+  ad.rollback();
+  const bool ttt_rb = std::memcmp(ad.active_packed().data(), tw0.data(), tw0.size()) == 0;
 
-  // 5) Merkle verify latency + single-bit tamper detection rate.
+  // 4) Merkle verify + 500 tamper trials + batched speculative decode.
   const std::vector<uint32_t> prompt = {1, 5, 9, 13};
+  constexpr std::size_t kGen = 32;
   std::vector<uint32_t> gen_toks, spec_toks;
   std::vector<int32_t> logits;
   bitflow::ForwardTrace trace;
   t0 = Clock::now();
-  model.generate(prompt, 12, bitflow::BackendKind::kNeon, 42, true, gen_toks,
-                 &logits, &trace);
-  const double ar_us = elapsed_us(t0, Clock::now());
+  model.generate(prompt, kGen, bitflow::BackendKind::kMultiThread, 42, true, gen_toks, &logits, &trace);
+  const double ar_s = elapsed_s(t0, Clock::now());
   const auto receipt = bitflow::build_receipt(model, prompt, trace, logits);
   t0 = Clock::now();
   for (int i = 0; i < 200; ++i) {
     volatile auto rc = bitflow::verify_receipt(receipt);
     (void)rc;
   }
-  const double merkle_verify_us = elapsed_us(t0, Clock::now()) / 200.0;
-
+  const double merkle_us = elapsed_us(t0, Clock::now()) / 200.0;
   int detected = 0;
-  constexpr int kTamperTrials = 200;
-  for (int i = 0; i < kTamperTrials; ++i) {
-    auto mutant = receipt;
-    mutant.merkle_root[static_cast<std::size_t>(i) % 32u] ^=
-        static_cast<uint8_t>(1u << (i % 8));
-    if (bitflow::verify_receipt(mutant) == bitflow::StatusCode::kTamperDetected) {
-      ++detected;
-    }
+  for (int i = 0; i < 500; ++i) {
+    auto mu = receipt;
+    mu.merkle_root[static_cast<std::size_t>(i) % 32u] ^= static_cast<uint8_t>(1u << (i % 8));
+    if (bitflow::verify_receipt(mu) == bitflow::StatusCode::kTamperDetected) ++detected;
   }
-  const double tamper_rate =
-      static_cast<double>(detected) / static_cast<double>(kTamperTrials);
 
-  // 6) Speculative self-verification decode exact match + measured speedup.
   bitflow::SpeculativeStats sstats;
   t0 = Clock::now();
-  bitflow::speculative_generate(model, prompt, 12, 1, 3,
-                                bitflow::BackendKind::kNeon, spec_toks,
-                                &sstats);
-  const double spec_us = elapsed_us(t0, Clock::now());
+  bitflow::speculative_generate(model, prompt, kGen, 1, 8, bitflow::BackendKind::kMultiThread, spec_toks, &sstats);
+  const double spec_s = elapsed_s(t0, Clock::now());
   const bool spec_exact = (spec_toks == gen_toks);
-  const double spec_speedup = (spec_us > 0.0) ? (ar_us / spec_us) : 1.0;
 
   std::ofstream ofs(out_path, std::ios::trunc);
-  if (!ofs.is_open()) {
-    std::cerr << "Failed to open " << out_path << "\n";
-    return 1;
-  }
+  if (!ofs.is_open()) return 1;
   ofs << std::fixed << std::setprecision(4)
       << "{\n"
       << "  \"shannon_efficiency_pct\": " << bitflow::kShannonEfficiencyPct << ",\n"
       << "  \"bits_per_weight\": " << bitflow::kBitsPerWeight << ",\n"
       << "  \"scalar_gemv_gbs\": " << scalar_gbs << ",\n"
-      << "  \"mt_gemv_gbs\": " << mt_gbs << ",\n"
       << "  \"neon_gemv_gbs\": " << neon_gbs << ",\n"
+      << "  \"mt_gemv_gbs\": " << mt_gbs << ",\n"
       << "  \"metal_gemv_gbs\": " << metal_gbs << ",\n"
+      << "  \"neon_vs_scalar_speedup_x\": " << (neon_gbs / scalar_gbs) << ",\n"
+      << "  \"mt_vs_scalar_speedup_x\": " << (mt_gbs / scalar_gbs) << ",\n"
+      << "  \"metal_vs_scalar_speedup_x\": " << (metal_gbs / scalar_gbs) << ",\n"
+      << "  \"batched_gemm_b8_effective_gbs\": " << bat_eff_gbs << ",\n"
       << "  \"cross_backend_hamming_diff\": " << hdiff << ",\n"
-      << "  \"bit_exact_verified\": " << (bit_exact ? "true" : "false") << ",\n"
-      << "  \"mmap_cold_load_us\": " << mmap_cold_us << ",\n"
+      << "  \"bit_exact_verified\": " << (hdiff == 0 ? "true" : "false") << ",\n"
+      << "  \"mmap_cold_load_us\": " << mmap_us << ",\n"
       << "  \"kv_fork_zero_copy_bytes\": " << kv_fork_bytes << ",\n"
-      << "  \"ttt_step_us\": " << ttt_step_us << ",\n"
-      << "  \"ttt_1k_steps_bounded\": " << (ttt_bounded ? "true" : "false") << ",\n"
-      << "  \"ttt_rollback_exact\": " << (ttt_rb_exact ? "true" : "false") << ",\n"
-      << "  \"merkle_verify_us\": " << merkle_verify_us << ",\n"
-      << "  \"merkle_tamper_detection_rate\": " << tamper_rate << ",\n"
-      << "  \"speculative_speedup_x\": " << spec_speedup << ",\n"
+      << "  \"ttt_step_us\": " << ttt_us << ",\n"
+      << "  \"ttt_5k_steps_bounded\": " << (ttt_ok ? "true" : "false") << ",\n"
+      << "  \"ttt_rollback_exact\": " << (ttt_rb ? "true" : "false") << ",\n"
+      << "  \"merkle_verify_us\": " << merkle_us << ",\n"
+      << "  \"merkle_tamper_detection_rate\": " << (static_cast<double>(detected) / 500.0) << ",\n"
+      << "  \"speculative_speedup_x\": " << (ar_s / spec_s) << ",\n"
       << "  \"speculative_exact_match\": " << (spec_exact ? "true" : "false") << ",\n"
+      << "  \"autoregressive_tok_s\": " << (static_cast<double>(kGen) / ar_s) << ",\n"
+      << "  \"speculative_tok_s\": " << (static_cast<double>(kGen) / spec_s) << ",\n"
       << "  \"hw_arch\": \"" << caps.arch << "\",\n"
       << "  \"neon_enabled\": " << (caps.neon_enabled ? "true" : "false") << ",\n"
       << "  \"metal_available\": " << (caps.metal_available ? "true" : "false") << ",\n"

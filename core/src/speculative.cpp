@@ -68,8 +68,6 @@ StatusCode speculative_generate(const TernaryTransformer& model,
     const std::size_t draft_base_len = draft_kv.seq_length(2);
     for (std::size_t i = 0; i < k; ++i) {
       verify_inputs.push_back(cur_tok);
-      // Forward draft token at exact position using append_kv_at semantics
-      // via isolated single-token step against draft_kv.
       std::vector<uint32_t> one = {cur_tok};
       st = model.forward_batch(one.data(), 1,
                                static_cast<uint32_t>(base_pos + i), 2,

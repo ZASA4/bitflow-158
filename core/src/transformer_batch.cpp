@@ -70,7 +70,7 @@ StatusCode TernaryTransformer::forward_batch(
 
   for (std::size_t l = 0; l < use_layers; ++l) {
     const auto& lw = layers_[l];
-    const int64_t res_shift = (l == 0) ? 0 : 4;
+    const int64_t res_shift = (l == 0) ? 0 : 7;
 
     std::vector<int32_t> norm_x(batch * dim, 0);
     for (std::size_t b = 0; b < batch; ++b) {

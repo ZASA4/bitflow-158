@@ -146,7 +146,7 @@ class MetalGpuBackend final : public GpuBackend {
       *static_cast<uint32_t*>([serr_ contents]) = 0u;
       const uint32_t ur = static_cast<uint32_t>(rows), uc = static_cast<uint32_t>(cols);
       const uint32_t ug = static_cast<uint32_t>(packed_row_bytes(cols));
-      const NSUInteger tg = 64u, ntgs = (rows + tg - 1u) / tg;
+      const NSUInteger tg = 128u, ntgs = (rows + 15u) >> 4;
       id<MTLCommandBuffer> cmd = [queue_ commandBuffer];
       id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
       [enc setComputePipelineState:p_tile16_];
